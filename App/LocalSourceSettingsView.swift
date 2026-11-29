@@ -64,8 +64,9 @@ struct LocalSourceSettingsView: View {
     }
     /// The global EPG fallback, on the Live page only: live sources that declare no
     /// programme guide of their own borrow this template (and, for a bundle-served
-    /// address, this bundle identity) when their channels carry a tvg-id. A source
-    /// with its own guide never sees it, and catchup stays each source's own.
+    /// address, this bundle identity) for the channels the template can be filled
+    /// for. A source with its own guide never sees it, and catchup stays each
+    /// source's own.
     @ViewBuilder private var epgSection: some View {
         if group == .live {
             WithPerceptionTracking {
@@ -78,7 +79,7 @@ struct LocalSourceSettingsView: View {
                         .keyboardType(.URL)
                         .accessibilityLabel("EPG 接口地址")
                         .accessibilityIdentifier("sources.live.epg.template")
-                    Text("模板里 {id} 填频道的 tvg-id，{date} 填日期（yyyy-MM-dd），例如 https://example.com/epg?id={id}&date={date}。")
+                    Text("模板里 {id} 填频道的 tvg-id，{name} 填频道名，{date} 填日期（yyyy-MM-dd），例如 https://example.com/epg?id={id}&date={date}。")
                         .font(.system(size: 14)).foregroundStyle(.secondary)
                     TextField("EPG 所属 bundle（可选）", text: $globalEPGBundle)
                         .font(.system(size: 21))

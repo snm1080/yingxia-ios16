@@ -4,8 +4,8 @@ import TVCore
 
 /// A channel's programme guide, in the WebHTV shape: a strip of days around today,
 /// the selected day's programmes, and catchup playback for finished programmes when
-/// the source declares it. Presented for channels whose source offers a guide and
-/// which carry a tvg-id; other channels never see the entry.
+/// the source declares it. Presented for channels whose source offers a guide the
+/// template can be filled for; other channels never see the entry.
 struct LiveGuideView: View {
     let source: LiveSource
     let channel: Channel

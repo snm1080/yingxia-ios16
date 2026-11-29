@@ -25,8 +25,8 @@ public enum LiveGuideSettings {
     public static let templateKey = "liveEPGTemplate"
     public static let bundleKey = "liveEPGBundle"
     /// The global EPG address template, in the source-level shape (`{id}` is the
-    /// channel's tvg-id, `{date}` is yyyy-MM-dd); nil when unset or blank, which
-    /// turns the global guide off.
+    /// channel's tvg-id, `{name}` its display name, `{date}` is yyyy-MM-dd); nil
+    /// when unset or blank, which turns the global guide off.
     public static var template: String? { stored(templateKey) }
     /// The bundle the global template is served by, named by the address that
     /// bundle's subscription was added with, when it is served by one at all;
@@ -39,8 +39,9 @@ public enum LiveGuideSettings {
 }
 
 /// Programme-guide plumbing for live sources that declare one, in the FongMi shape:
-/// the source's `epg` address template carries `{id}` (the channel's tvg-id) and
-/// `{date}` (yyyy-MM-dd) placeholders and answers one day of programmes as JSON;
+/// the source's `epg` address template carries `{id}` (the channel's tvg-id),
+/// `{name}` (its display name) and `{date}` (yyyy-MM-dd) placeholders and answers
+/// one day of programmes as JSON;
 /// its `catchup` declaration turns a finished programme into a replay address.
 /// A source without its own template falls back to the viewer's global one
 /// (`LiveGuideSettings`); catchup is never global — it stays the source's own.
@@ -73,11 +74,26 @@ public enum LiveGuide {
     }
 
     public static func epgURL(source: LiveSource, channel: Channel, date: Date) -> URL? {
-        guard let template = effectiveTemplate(for: source), let tvgId = channel.tvgId, !tvgId.isEmpty else { return nil }
+        guard let template = effectiveTemplate(for: source), canFill(template, for: channel) else { return nil }
+        // `{name}` lands in a query value and a channel name is display text —
+        // often Chinese, sometimes carrying separators — so it is percent-encoded
+        // for a query slot; `{id}` is a URL-safe tvg-id and stays verbatim, as
+        // it always has. The name goes in last so nothing rewrites inside it.
+        var queryValueAllowed = CharacterSet.urlQueryAllowed
+        queryValueAllowed.remove(charactersIn: "&=+?#")
+        let name = channel.name.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? channel.name
         let text = template
-            .replacingOccurrences(of: "{id}", with: tvgId)
+            .replacingOccurrences(of: "{id}", with: channel.tvgId ?? "")
             .replacingOccurrences(of: "{date}", with: dateString(for: date))
+            .replacingOccurrences(of: "{name}", with: name)
         return (try? WebAddress.resolve(text, relativeTo: source.url)) ?? URL(string: text)
+    }
+
+    /// Whether a guide template can be filled for this channel: a template that
+    /// asks for `{id}` needs the channel's tvg-id, while one that only names the
+    /// channel (`{name}`) and the day works for every channel.
+    public static func canFill(_ template: String, for channel: Channel) -> Bool {
+        !template.contains("{id}") || !(channel.tvgId ?? "").isEmpty
     }
 
     private struct Response: Decodable {

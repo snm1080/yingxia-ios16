@@ -275,9 +275,12 @@ public struct LiveSource: Identifiable, Codable, Hashable, Sendable {
     }
     /// A guide can only be shown when an effective template offers one — the
     /// source's own, or the viewer's global EPG setting when the source declares
-    /// none — and the channel carries a tvg-id to fill the template with.
+    /// none — and the template can be filled for the channel: one that asks for
+    /// `{id}` needs the channel's tvg-id, while a `{name}` template works for
+    /// every channel.
     public func supportsGuide(for channel: Channel) -> Bool {
-        LiveGuide.effectiveTemplate(for: self) != nil && !(channel.tvgId ?? "").isEmpty
+        guard let template = LiveGuide.effectiveTemplate(for: self) else { return false }
+        return LiveGuide.canFill(template, for: channel)
     }
 }
 
