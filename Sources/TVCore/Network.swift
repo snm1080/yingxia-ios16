@@ -66,11 +66,39 @@ public struct HTTPClient: Sendable {
             return try await get(url, headers: source.headers)
         }
         do { return try await get(url, headers: source.headers) }
-        catch let error as URLError where error.code == .cannotConnectToHost {
+        catch {
+            // Two failures say the written address is not reaching this bundle's
+            // routes: the port refuses outright (the worker was evicted), or a
+            // listener answers 404 (something is on the port, but it has not —
+            // or no longer — registered these routes; the classic shape of
+            // entering the live section cold, before any /call traffic has woken
+            // the bundle). Both earn the same wake-up; every other error, and a
+            // wake-up that yields no base, surfaces the original error.
+            let trigger: String
+            if let urlError = error as? URLError, urlError.code == .cannotConnectToHost {
+                trigger = "connect refused"
+            } else if let tvError = error as? TVError, case .http(404) = tvError {
+                trigger = "http 404"
+            } else { throw error }
+            Diagnostics.shared.record(.warning, "live", "self-heal triggered (\(trigger)) for \(url.path) at port \(url.port ?? 0); waking its bundle")
             guard let added = URL(string: identity),
                   let base = await EmbeddedNodeHost.shared.bundleBase(addedAddress: added, http: self),
-                  let rebased = url.rebased(on: base) else { throw error }
-            return try await get(rebased, headers: source.headers)
+                  let rebased = url.rebased(on: base) else {
+                Diagnostics.shared.record(.warning, "live", "self-heal wake-up gave no base for \(url.path); surfacing the original error")
+                throw error
+            }
+            // Even when the answer is the port already written, the wake itself
+            // restarted the worker (and its route registration), so the retry is
+            // still worth its one attempt.
+            Diagnostics.shared.record(.info, "live", "self-heal retrying \(rebased.path) at port \(rebased.port ?? 0)\(rebased.port == url.port ? " (unchanged port, after wake)" : "")")
+            do {
+                let result = try await get(rebased, headers: source.headers)
+                Diagnostics.shared.record(.info, "live", "self-heal recovered \(rebased.path) at port \(rebased.port ?? 0)")
+                return result
+            } catch {
+                Diagnostics.shared.record(.warning, "live", "self-heal retry failed for \(rebased.path): \(error.localizedDescription)")
+                throw error
+            }
         }
         #else
         return try await get(url, headers: source.headers)
