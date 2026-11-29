@@ -1039,6 +1039,12 @@ import TVCore
             $0.enabled && localSourceGroups[$0.address] == .subscription
         }.flatMap { documents[$0.address] }
         CatPawDanmaku.configure(subscriptions: enabledDocuments, activeSubscription: activeDanmakuSubscription)
+        #if os(iOS) || os(tvOS)
+        // The live-entry wake-up resolves bundle identities against the raw
+        // documents, not the merged view above: a bundle filed under Live
+        // merges as playlists only, but its worker is still the one to wake.
+        EmbeddedNodeHost.configureBundleOrigins(subscriptions.filter(\.enabled).compactMap { documents[$0.address] })
+        #endif
         subscription = Subscription.merge(enabledDocuments)?.withCloudSources(extrasUnlocked ? cloudDocument : nil)
         let owners = Dictionary(subscriptions.compactMap { entry -> (URL, String)? in
             guard let document = documents[entry.address] else { return nil }

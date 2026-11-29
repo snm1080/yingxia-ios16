@@ -17,6 +17,43 @@ public actor EmbeddedNodeHost {
     private struct Control: Decodable { var port: Int?; var token: String?; var error: String? }
     private var control: Task<Control, Error>?
     private var relistening: Task<Control, Error>?
+
+    /// The added subscriptions' bundle → origin registry, in the shape of
+    /// `CatPawDanmaku.configure`: the app rebuilds it whenever its document set
+    /// changes, and `bundleBase` resolves a live entry's bundle identity
+    /// through it. Keyed by the bundle's script address (the checksum address
+    /// normalized), valued by the origin that subscription's own traffic keys
+    /// its worker on — the address it was fetched from, checksum suffix and
+    /// all — because the pool key derives from that origin verbatim, and an
+    /// identity that differs from it in any character names a different,
+    /// blank-profile worker.
+    private static let bundleOriginLock = NSLock()
+    nonisolated(unsafe) private static var bundleOrigins: [String: URL] = [:]
+
+    /// Records which origin each added subscription's CatPawOpen bundle runs
+    /// under. A bundle claimed by two subscriptions (mirrors of one source)
+    /// keeps the first one's origin, the order the merged library shows.
+    public static func configureBundleOrigins(_ subscriptions: [Subscription]) {
+        var map: [String: URL] = [:]
+        for document in subscriptions {
+            for site in document.sites where site.raw["catPawOpen"] != nil {
+                guard let bundle = try? site.scriptURL(origin: document.origin) else { continue }
+                let key = bundleScriptURL(bundle).absoluteString
+                if map[key] == nil { map[key] = document.origin }
+            }
+        }
+        bundleOriginLock.withLock { bundleOrigins = map }
+    }
+
+    private static func subscriptionOrigin(for bundle: URL) -> URL? {
+        bundleOriginLock.withLock { bundleOrigins[bundle.absoluteString] }
+    }
+
+    /// The script a bundle address names: its checksum file (`…/index.js.md5`)
+    /// or the script itself.
+    private static func bundleScriptURL(_ address: URL) -> URL {
+        address.path.lowercased().hasSuffix(".js.md5") ? address.deletingPathExtension() : address
+    }
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 150
@@ -139,14 +176,31 @@ public actor EmbeddedNodeHost {
     /// The pool evicts idle workers and a restarted bundle listens on a new port, so
     /// the port written into a live entry dies with the old worker while the bundle
     /// itself is one wake-up away; a live fetch that names its bundle asks here and
-    /// retries at the answer. The bundle is named by the address its subscription
-    /// was added with — the same derivation `request` keys profiles on finds the
-    /// same worker. Nil when Node can't say; the caller keeps its written address.
+    /// retries at the answer. The wake-up must name the worker the bundle's own
+    /// traffic uses, and the pool key derives from the origin verbatim: a live
+    /// entry's identity is the bundle's bare script address, while the
+    /// subscription was fetched from — and its traffic still keys on — the
+    /// address it was added with, checksum suffix and all. Asking under the
+    /// entry's identity therefore wakes a different, blank-profile copy of the
+    /// bundle (no panel-added spiders, no `/live` routes), so the identity is
+    /// first resolved through the added subscriptions (`configureBundleOrigins`)
+    /// and the wake-up goes out under the matched subscription's own origin;
+    /// only an identity no added subscription claims falls back to naming
+    /// itself as its origin, as before. Nil when Node can't say; the caller
+    /// keeps its written address.
     public func bundleBase(addedAddress: URL, http: HTTPClient) async -> URL? {
         guard Self.available else { return nil }
         // The added address may name the checksum file; the bundle is the script it checks.
-        let bundleURL = addedAddress.path.lowercased().hasSuffix(".js.md5") ? addedAddress.deletingPathExtension() : addedAddress
-        guard let body = try? await callBody(bundleURL: bundleURL, origin: addedAddress, params: ["catBase": "1"], operationID: nil, http: http),
+        let bundleURL = Self.bundleScriptURL(addedAddress)
+        let origin: URL
+        if let registered = Self.subscriptionOrigin(for: bundleURL) {
+            origin = registered
+            Diagnostics.shared.record(.info, "live", "bundle base for \(bundleURL.absoluteString) resolved via subscription origin \(registered.absoluteString)")
+        } else {
+            origin = addedAddress
+            Diagnostics.shared.record(.info, "live", "bundle base for \(bundleURL.absoluteString) matched no subscription; using the identity verbatim as origin")
+        }
+        guard let body = try? await callBody(bundleURL: bundleURL, origin: origin, params: ["catBase": "1"], operationID: nil, http: http),
               let control = try? await start() else { return nil }
         let answer: Data
         do { answer = try await send(body, to: control) }

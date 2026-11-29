@@ -46,11 +46,17 @@ public struct HTTPClient: Sendable {
     /// A live fetch (playlist or guide) that can outlive its written address. Relocation
     /// (in the callers) covers a bundle that moved within its own lifetime; when the
     /// worker itself was evicted, its port is simply dead and only the bundle's identity
-    /// can bring it back. An entry that names its bundle gets one wake-up: on a refused
-    /// connection, ask the host for the base the bundle listens on now and retry once
-    /// with this address's path and query on that base. Every other failure — and any
-    /// failure of the wake-up itself — surfaces the original error, so an entry without
-    /// a usable bundle behaves exactly as before.
+    /// can bring it back. An entry that names its bundle gets a wake-up: on a refused
+    /// connection or a 404, ask the host for the base the bundle listens on now and
+    /// retry with this address's path and query on that base. The wake-up resolves
+    /// the identity through the added subscriptions (`EmbeddedNodeHost.bundleBase`),
+    /// so it names the worker the bundle's own traffic uses; should that round
+    /// still fail, one more round goes out under the identity's other written form
+    /// (a bundle is as often added by its checksum address, `…/index.js.md5`, as by
+    /// the script's own), in case the registry missed a subscription the other
+    /// form would have named. Every other failure — and a wake-up that yields no
+    /// base in either form — surfaces the original error, so an entry without a
+    /// usable bundle behaves exactly as before.
     public func liveData(_ url: URL, source: LiveSource) async throws -> (Data, URL) {
         try await liveData(url, source: source, bundleIdentity: source.bundle)
     }
@@ -81,24 +87,25 @@ public struct HTTPClient: Sendable {
                 trigger = "http 404"
             } else { throw error }
             Diagnostics.shared.record(.warning, "live", "self-heal triggered (\(trigger)) for \(url.path) at port \(url.port ?? 0); waking its bundle")
-            guard let added = URL(string: identity),
-                  let base = await EmbeddedNodeHost.shared.bundleBase(addedAddress: added, http: self),
-                  let rebased = url.rebased(on: base) else {
+            guard let added = URL(string: identity) else { throw error }
+            let alternate = alternateIdentityForm(of: added)
+            let first = await heal(identity: added, url: url, source: source, alternate: false)
+            if let data = first.data { return data }
+            if first.error == nil, alternate == nil {
                 Diagnostics.shared.record(.warning, "live", "self-heal wake-up gave no base for \(url.path); surfacing the original error")
                 throw error
             }
-            // Even when the answer is the port already written, the wake itself
-            // restarted the worker (and its route registration), so the retry is
-            // still worth its one attempt.
-            Diagnostics.shared.record(.info, "live", "self-heal retrying \(rebased.path) at port \(rebased.port ?? 0)\(rebased.port == url.port ? " (unchanged port, after wake)" : "")")
-            do {
-                let result = try await get(rebased, headers: source.headers)
-                Diagnostics.shared.record(.info, "live", "self-heal recovered \(rebased.path) at port \(rebased.port ?? 0)")
-                return result
-            } catch {
-                Diagnostics.shared.record(.warning, "live", "self-heal retry failed for \(rebased.path): \(error.localizedDescription)")
-                throw error
+            if first.error == nil {
+                Diagnostics.shared.record(.warning, "live", "self-heal wake-up gave no base for \(url.path)")
             }
+            guard let alternate else { throw first.error ?? error }
+            Diagnostics.shared.record(.info, "live", "self-heal trying alternate identity form \(alternate.absoluteString) for \(url.path)")
+            let second = await heal(identity: alternate, url: url, source: source, alternate: true)
+            if let data = second.data { return data }
+            if second.error == nil {
+                Diagnostics.shared.record(.warning, "live", "self-heal alternate-form wake-up gave no base for \(url.path)")
+            }
+            throw second.error ?? first.error ?? error
         }
         #else
         return try await get(url, headers: source.headers)
@@ -116,3 +123,38 @@ extension URL {
         return components.url
     }
 }
+
+#if os(iOS) || os(tvOS)
+extension HTTPClient {
+    /// One wake-up round for a dead live address: ask the host where the bundle
+    /// named by `identity` listens now, and fetch the address rebased onto the
+    /// answer. Even when the answer is the port already written, the wake itself
+    /// restarted the worker (and its route registration), so the retry is still
+    /// worth its one attempt. `data` is the fetch when it lands; `error` is what
+    /// the retry died with; both are nil when the wake-up yielded no base to try.
+    fileprivate func heal(identity: URL, url: URL, source: LiveSource, alternate: Bool) async -> (data: (Data, URL)?, error: Error?) {
+        guard let base = await EmbeddedNodeHost.shared.bundleBase(addedAddress: identity, http: self),
+              let rebased = url.rebased(on: base) else { return (nil, nil) }
+        let form = alternate ? " (alternate identity form)" : ""
+        Diagnostics.shared.record(.info, "live", "self-heal retrying \(rebased.path) at port \(rebased.port ?? 0)\(rebased.port == url.port ? " (unchanged port, after wake)" : "")\(form)")
+        do {
+            let result = try await get(rebased, headers: source.headers)
+            Diagnostics.shared.record(.info, "live", "self-heal recovered \(rebased.path) at port \(rebased.port ?? 0)\(form)")
+            return (result, nil)
+        } catch {
+            Diagnostics.shared.record(.warning, "live", "self-heal retry failed for \(rebased.path): \(error.localizedDescription)\(form)")
+            return (nil, error)
+        }
+    }
+
+    /// The identity's other written form: the checksum address (`…/index.js.md5`)
+    /// for a script address, the script address for a checksum one; nil when the
+    /// identity is neither.
+    fileprivate func alternateIdentityForm(of url: URL) -> URL? {
+        let path = url.path.lowercased()
+        if path.hasSuffix(".js.md5") { return url.deletingPathExtension() }
+        if path.hasSuffix(".js") { return URL(string: url.absoluteString + ".md5") }
+        return nil
+    }
+}
+#endif
