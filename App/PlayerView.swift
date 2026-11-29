@@ -878,7 +878,9 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
         restoreInteractivePopGesture(in: scene)
         // A dismissal is also where a rotation wedge forms; (re)arm every
         // stack's fallback edge pan against it while the hierarchy is settled.
-        PopGestureFallback.install(in: scene)
+        // settleRelease only ever runs on the main actor (its callers hand it
+        // there), as the AppDelegate's orientation mask already assumes.
+        MainActor.assumeIsolated { PopGestureFallback.install(in: scene) }
     }
 
     /// UIKit disables the stack's interactive pop gesture for the duration of
