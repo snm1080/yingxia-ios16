@@ -880,7 +880,7 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
         // stack's fallback edge pan against it while the hierarchy is settled.
         // settleRelease only ever runs on the main actor (its callers hand it
         // there), as the AppDelegate's orientation mask already assumes.
-        MainActor.assumeIsolated { PopGestureFallback.install(in: scene) }
+        MainActor.assumeIsolated { PopGestureFallback.install(in: scene, source: "settleRelease") }
     }
 
     /// UIKit disables the stack's interactive pop gesture for the duration of
