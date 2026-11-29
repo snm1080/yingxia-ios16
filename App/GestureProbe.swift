@@ -17,10 +17,10 @@ import TVCore
 ///  3. Log lines beside build 49's settleRelease / pop-gesture reset, so the
 ///     dumps can be matched against what the reset actually did.
 ///
-/// Threading: the arm/dismiss/dump/reset entry points run on the main thread
-/// (SwiftUI onDismiss, the main-actor PlayerOrientation, the main queue).
-/// The write hook can fire on any thread, so the small shared counters sit
-/// behind a lock and off-main writes skip hierarchy reads.
+/// Threading: UIKit declarations are main-actor isolated in this module, so
+/// every hierarchy read sits in a @MainActor function. The write hook itself
+/// can fire on any thread: it synchronously captures only the value and the
+/// call stack, then hands the recognizer to the main actor for identification.
 enum GestureProbe {
     private static let stateLock = NSLock()
     private nonisolated(unsafe) static var installed = false
@@ -35,7 +35,7 @@ enum GestureProbe {
 
     /// First player presentation arms the probe: the hook is installed here,
     /// so launch-time UIKit writes to gesture recognizers are never recorded.
-    static func arm() {
+    @MainActor static func arm() {
         installHookIfNeeded()
         stateLock.lock()
         let first = !armed
@@ -48,7 +48,7 @@ enum GestureProbe {
 
     /// The player cover's onDismiss fired: anchor the timeline and schedule
     /// the four state dumps.
-    static func playerDismissed() {
+    @MainActor static func playerDismissed() {
         installHookIfNeeded()
         stateLock.lock()
         armed = true
@@ -58,13 +58,15 @@ enum GestureProbe {
         Diagnostics.shared.record(.info, "gesture.probe", "dismiss: onDismiss fired, dumps scheduled")
         dump(label: "+0s")
         for (label, delay) in [("+0.3s", 0.3), ("+1s", 1.0), ("+2s", 2.0)] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { dump(label: label) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { dump(label: label) }
+            }
         }
     }
 
     // MARK: - Build 49 reset bookkeeping (called from PlayerOrientation)
 
-    static func noteSettleRelease() {
+    @MainActor static func noteSettleRelease() {
         Diagnostics.shared.record(.info, "gesture.probe",
             "settleRelease executed\(sinceDismissText())")
     }
@@ -72,7 +74,7 @@ enum GestureProbe {
     /// `target` is the navigation controller build 49's reset is about to write
     /// (nil when the search found none). Logged BEFORE the write, so the
     /// swizzle's own write line follows it in the log.
-    static func noteReset(target: UINavigationController?) {
+    @MainActor static func noteReset(target: UINavigationController?) {
         guard let target else {
             Diagnostics.shared.record(.warning, "gesture.probe",
                 "reset: no navigation controller found, nothing written\(sinceDismissText())")
@@ -86,16 +88,13 @@ enum GestureProbe {
 
     // MARK: - Write hook (called from the swizzled setter, any thread)
 
-    static func noteWrite(recognizer: UIGestureRecognizer, newValue: Bool) {
-        // Cheap rejects first: the setter fires for every recognizer in the app.
+    /// Synchronous part, safe on any thread: counter bookkeeping and the call
+    /// stack are captured here; the recognizer is identified on the main actor.
+    nonisolated static func noteWrite(recognizer: UIGestureRecognizer, newValue: Bool) {
         stateLock.lock()
         let isArmed = armed
         stateLock.unlock()
         guard isArmed else { return }
-        // The pop recognizer's delegate is its navigation controller; the
-        // identity check makes the identification exact.
-        guard let nav = recognizer.delegate as? UINavigationController,
-              nav.interactivePopGestureRecognizer === recognizer else { return }
         stateLock.lock()
         writeCount += 1
         let count = writeCount
@@ -105,14 +104,27 @@ enum GestureProbe {
             Diagnostics.shared.record(.warning, "gesture.probe", "write log cap reached, further writes not recorded")
         }
         let stack = Thread.callStackSymbols.prefix(28).joined(separator: " | ")
-        let context = Thread.isMainThread
-            ? "nav=\(pointer(nav)) top=\(topName(nav)) depth=\(nav.viewControllers.count)"
-            : "nav=\(pointer(nav)) (off-main thread, hierarchy not read)"
-        Diagnostics.shared.record(newValue ? .debug : .warning, "gesture.probe",
-            "write enabled=\(newValue) \(context)\(sinceDismissText()) stack: \(String(stack.prefix(1400)))")
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { identifyAndLog(recognizer: recognizer, newValue: newValue, stack: stack) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { identifyAndLog(recognizer: recognizer, newValue: newValue, stack: stack) }
+            }
+        }
     }
 
-    private static func sinceDismissText() -> String {
+    /// Main-actor part: is this recognizer a navigation stack's pop gesture?
+    /// Its delegate is its navigation controller; the identity check makes
+    /// the identification exact. Non-pop recognizers are silently dropped.
+    @MainActor private static func identifyAndLog(recognizer: UIGestureRecognizer, newValue: Bool, stack: String) {
+        guard let nav = recognizer.delegate as? UINavigationController,
+              nav.interactivePopGestureRecognizer === recognizer else { return }
+        Diagnostics.shared.record(newValue ? .debug : .warning, "gesture.probe",
+            "write enabled=\(newValue) nav=\(pointer(nav)) top=\(topName(nav)) depth=\(nav.viewControllers.count)"
+            + "\(sinceDismissText()) stack: \(String(stack.prefix(1400)))")
+    }
+
+    private nonisolated static func sinceDismissText() -> String {
         stateLock.lock()
         let anchor = lastDismissAt
         stateLock.unlock()
@@ -122,7 +134,7 @@ enum GestureProbe {
 
     // MARK: - State dumps
 
-    private static func dump(label: String) {
+    @MainActor private static func dump(label: String) {
         guard let scene = UIApplication.shared.appWindowScene, let window = scene.keyWindow ?? scene.windows.first else {
             Diagnostics.shared.record(.warning, "gesture.probe", "dump \(label): no key window")
             return
@@ -152,21 +164,21 @@ enum GestureProbe {
 
     // MARK: - Identities
 
-    private static func pointer(_ object: AnyObject) -> String {
+    private nonisolated static func pointer(_ object: AnyObject) -> String {
         String(describing: Unmanaged.passUnretained(object).toOpaque())
     }
 
-    private static func name(_ controller: UIViewController?) -> String {
+    @MainActor private static func name(_ controller: UIViewController?) -> String {
         controller.map { String(describing: type(of: $0)) } ?? "nil"
     }
 
-    private static func topName(_ nav: UINavigationController) -> String {
+    @MainActor private static func topName(_ nav: UINavigationController) -> String {
         nav.topViewController.map { String(describing: type(of: $0)) } ?? "nil"
     }
 
     // MARK: - Hook installation
 
-    private static func installHookIfNeeded() {
+    private nonisolated static func installHookIfNeeded() {
         stateLock.lock()
         let already = installed
         installed = true
