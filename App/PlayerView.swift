@@ -762,6 +762,7 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
     private static var requestID = UUID()
 
     static func begin(presentationID: Presentation) {
+        GestureProbe.arm()
         guard !presentationID.retired, self.presentationID !== presentationID else { return }
         self.presentationID?.retired = true
         if UIDevice.current.userInterfaceIdiom == .pad {
@@ -874,6 +875,7 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
     }
 
     private static func settleRelease(landscape: Bool?, scene: UIWindowScene, identity: UUID) {
+        GestureProbe.noteSettleRelease()
         submit(landscape: landscape, scene: scene, identity: identity, locksDirection: false, completedTransitions: [])
         restoreInteractivePopGesture(in: scene)
     }
@@ -884,7 +886,10 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
     /// stack's gesture back explicitly. Best effort: no navigation controller
     /// in the hierarchy means there is nothing to restore.
     private static func restoreInteractivePopGesture(in scene: UIWindowScene) {
-        guard let root = scene.keyWindow?.rootViewController else { return }
+        guard let root = scene.keyWindow?.rootViewController else {
+            GestureProbe.noteReset(target: nil)
+            return
+        }
         var top = root
         while let presented = top.presentedViewController { top = presented }
         func deepestNavigationController(from controller: UIViewController) -> UINavigationController? {
@@ -894,7 +899,9 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
             }
             return found
         }
-        deepestNavigationController(from: top)?.interactivePopGestureRecognizer?.isEnabled = true
+        let target = deepestNavigationController(from: top)
+        GestureProbe.noteReset(target: target)
+        target?.interactivePopGestureRecognizer?.isEnabled = true
     }
 }
 #else

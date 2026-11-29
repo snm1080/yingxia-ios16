@@ -497,6 +497,7 @@ private struct PlayerPresentation: ViewModifier {
                 if value == nil { playing = nil }
             }), onDismiss: {
                 #if os(iOS)
+                GestureProbe.playerDismissed()
                 PlayerOrientation.release(presentationID: presentationID)
                 if orientationID === presentationID { orientationID = PlayerOrientation.Presentation() }
                 PictureInPicture.shared.coverDismissed()
