@@ -19,6 +19,8 @@ struct LocalSourceSettingsView: View {
     @State private var reorderSession = LocalSettingsReorderSession()
     @State private var sourceRecords: [String: LocalSourceRecord] = [:]
     @State private var editing: EditingLocalSource?
+    @AppStorage(LiveGuideSettings.templateKey) private var globalEPGTemplate = ""
+    @AppStorage(LiveGuideSettings.bundleKey) private var globalEPGBundle = ""
     private var activeEntry: SubscriptionEntry? { store.managedSubscriptions(in: group).first(where: \.enabled) }
     var body: some View {
         WithPerceptionTracking {
@@ -58,7 +60,38 @@ struct LocalSourceSettingsView: View {
         }
     }
     private var sourceForm: some View {
-        SettingsPage(title: group.title) { accountSection; importSection; entriesSection }
+        SettingsPage(title: group.title) { accountSection; importSection; epgSection; entriesSection }
+    }
+    /// The global EPG fallback, on the Live page only: live sources that declare no
+    /// programme guide of their own borrow this template (and, for a bundle-served
+    /// address, this bundle identity) when their channels carry a tvg-id. A source
+    /// with its own guide never sees it, and catchup stays each source's own.
+    @ViewBuilder private var epgSection: some View {
+        if group == .live {
+            WithPerceptionTracking {
+                SettingsGroup(title: "节目单（EPG）",
+                              footer: "没有自带节目单的直播源用这个地址调节目单；源自带节目单时仍用它自己的。留空则关闭全局节目单。") {
+                    TextField("EPG 接口地址", text: $globalEPGTemplate)
+                        .font(.system(size: 21))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .accessibilityLabel("EPG 接口地址")
+                        .accessibilityIdentifier("sources.live.epg.template")
+                    Text("模板里 {id} 填频道的 tvg-id，{date} 填日期（yyyy-MM-dd），例如 https://example.com/epg?id={id}&date={date}。")
+                        .font(.system(size: 14)).foregroundStyle(.secondary)
+                    TextField("EPG 所属 bundle（可选）", text: $globalEPGBundle)
+                        .font(.system(size: 21))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .accessibilityLabel("EPG 所属 bundle")
+                        .accessibilityIdentifier("sources.live.epg.bundle")
+                    Text("全局地址指向本机 bundle（如 dou 的央视频节目单）时，填该 bundle 添加订阅时用的地址：取数连不上时 App 会唤醒它并问现在的地址。公网地址留空即可。")
+                        .font(.system(size: 14)).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
     private var importFooter: String {
         switch group {

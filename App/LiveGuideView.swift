@@ -150,7 +150,7 @@ struct LiveGuideView: View {
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
-            Diagnostics.shared.failure("live-guide", "epg host=\(source.epg.flatMap { URL(string: $0)?.host() } ?? "-")", error)
+            Diagnostics.shared.failure("live-guide", "epg host=\(LiveGuide.effectiveTemplate(for: source).flatMap { URL(string: $0)?.host() } ?? "-")", error)
             programs = []
             failed = true
         }

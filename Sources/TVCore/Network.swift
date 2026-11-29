@@ -52,8 +52,16 @@ public struct HTTPClient: Sendable {
     /// failure of the wake-up itself — surfaces the original error, so an entry without
     /// a usable bundle behaves exactly as before.
     public func liveData(_ url: URL, source: LiveSource) async throws -> (Data, URL) {
+        try await liveData(url, source: source, bundleIdentity: source.bundle)
+    }
+
+    /// As above, with the wake-up identity named by the caller. The identity belongs
+    /// to whichever configuration the address came from, which is not always the
+    /// source's own: a guide fetched under the viewer's global EPG template wakes
+    /// the global setting's bundle, not the (identity-less, for this purpose) source's.
+    public func liveData(_ url: URL, source: LiveSource, bundleIdentity: String?) async throws -> (Data, URL) {
         #if os(iOS) || os(tvOS)
-        guard let identity = source.bundle, url.scheme == "http",
+        guard let identity = bundleIdentity, url.scheme == "http",
               ["127.0.0.1", "localhost"].contains(url.host ?? "") else {
             return try await get(url, headers: source.headers)
         }

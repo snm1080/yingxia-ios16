@@ -273,9 +273,11 @@ public struct LiveSource: Identifiable, Codable, Hashable, Sendable {
     public init(name: String, url: URL, headers: [String: String] = [:], epg: String? = nil, catchup: LiveCatchup? = nil, bundle: String? = nil) {
         self.name = name; self.url = url; self.headers = headers; self.epg = epg; self.catchup = catchup; self.bundle = bundle
     }
-    /// A guide can only be shown when the source offers one and the channel carries a tvg-id.
+    /// A guide can only be shown when an effective template offers one — the
+    /// source's own, or the viewer's global EPG setting when the source declares
+    /// none — and the channel carries a tvg-id to fill the template with.
     public func supportsGuide(for channel: Channel) -> Bool {
-        epg != nil && !(channel.tvgId ?? "").isEmpty
+        LiveGuide.effectiveTemplate(for: self) != nil && !(channel.tvgId ?? "").isEmpty
     }
 }
 

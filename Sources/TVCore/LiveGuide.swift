@@ -17,11 +17,49 @@ public struct LiveProgram: Identifiable, Hashable, Sendable {
     }
 }
 
+/// The viewer's global programme-guide fallback (Settings › Live), for live sources
+/// that declare no guide of their own. Stored in user defaults like the app's other
+/// TVCore preferences; both values default to unset, which is exactly the behaviour
+/// sources without an `epg` have always had, so nothing changes until it is filled in.
+public enum LiveGuideSettings {
+    public static let templateKey = "liveEPGTemplate"
+    public static let bundleKey = "liveEPGBundle"
+    /// The global EPG address template, in the source-level shape (`{id}` is the
+    /// channel's tvg-id, `{date}` is yyyy-MM-dd); nil when unset or blank, which
+    /// turns the global guide off.
+    public static var template: String? { stored(templateKey) }
+    /// The bundle the global template is served by, named by the address that
+    /// bundle's subscription was added with, when it is served by one at all;
+    /// nil for a public address, which needs no waking.
+    public static var bundle: String? { stored(bundleKey) }
+    private static func stored(_ key: String) -> String? {
+        let value = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
+    }
+}
+
 /// Programme-guide plumbing for live sources that declare one, in the FongMi shape:
 /// the source's `epg` address template carries `{id}` (the channel's tvg-id) and
 /// `{date}` (yyyy-MM-dd) placeholders and answers one day of programmes as JSON;
 /// its `catchup` declaration turns a finished programme into a replay address.
+/// A source without its own template falls back to the viewer's global one
+/// (`LiveGuideSettings`); catchup is never global — it stays the source's own.
 public enum LiveGuide {
+    /// The template a guide fetch for this source runs under: the source's own when
+    /// it declares one, otherwise the global setting's (nil when both are unset).
+    public static func effectiveTemplate(for source: LiveSource) -> String? {
+        source.epg ?? LiveGuideSettings.template
+    }
+
+    /// The bundle identity a guide fetch for this source wakes on a refused
+    /// connection: the identity belongs to whichever configuration supplied the
+    /// template — the source's own bundle for its own template, the global
+    /// setting's bundle for the global template (the fetch is then made on behalf
+    /// of a source that carries no identity of its own for this purpose).
+    public static func effectiveBundle(for source: LiveSource) -> String? {
+        source.epg != nil ? source.bundle : LiveGuideSettings.bundle
+    }
+
     /// Days the guide offers around today: a week back plus tomorrow, the range WebHTV's epg7 build uses.
     public static let dayOffsets: [Int] = Array(-6...1)
 
@@ -35,7 +73,7 @@ public enum LiveGuide {
     }
 
     public static func epgURL(source: LiveSource, channel: Channel, date: Date) -> URL? {
-        guard let template = source.epg, let tvgId = channel.tvgId, !tvgId.isEmpty else { return nil }
+        guard let template = effectiveTemplate(for: source), let tvgId = channel.tvgId, !tvgId.isEmpty else { return nil }
         let text = template
             .replacingOccurrences(of: "{id}", with: tvgId)
             .replacingOccurrences(of: "{date}", with: dateString(for: date))
@@ -136,7 +174,11 @@ public actor LiveGuideStore {
     public init() {}
 
     public func programs(source: LiveSource, channel: Channel, date: Date, http: HTTPClient = HTTPClient()) async throws -> [LiveProgram] {
+        // The effective template is part of the key: the same source and day can be
+        // answered by the source's own template or by the global fallback, and a
+        // settings change must not be served the other configuration's answer.
         let key = source.id + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
+            + "|" + (LiveGuide.effectiveTemplate(for: source) ?? "")
         if let cached = cache[key] { return cached }
         guard var url = LiveGuide.epgURL(source: source, channel: channel, date: date) else { return [] }
         #if os(iOS) || os(tvOS)
@@ -145,7 +187,7 @@ public actor LiveGuideStore {
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif
-        let (data, _) = try await http.liveData(url, source: source)
+        let (data, _) = try await http.liveData(url, source: source, bundleIdentity: LiveGuide.effectiveBundle(for: source))
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs
         return programs
