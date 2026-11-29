@@ -847,6 +847,14 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
     static func release(presentationID: Presentation) {
         presentationID.retired = true
         guard self.presentationID === presentationID else { return }
+        // A playback whose direction differed from the posture it started in
+        // forced the interface to rotate — the shape that leaves the pop
+        // gesture wedged (see `reassertOrientation`). Capture it before the
+        // request state is torn down; on a phone the browsing posture is
+        // portrait, on an iPad it is the posture `begin` recorded.
+        let startLandscape = presentationID.returnLandscape ?? (UIDevice.current.userInterfaceIdiom == .phone ? false : nil)
+        let mismatched: Bool
+        if let requestedLandscape, let startLandscape { mismatched = requestedLandscape != startLandscape } else { mismatched = false }
         self.presentationID = nil; hasAppeared = false; requestedLandscape = nil
         mask = browsingMask
         // State teardown is immediate, but the geometry commit waits until the
@@ -866,14 +874,14 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
             controller = current.presentedViewController
         }
         if let transition, transition.animate(alongsideTransition: nil, completion: { _ in
-            Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity) }
+            Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity, mismatched: mismatched) }
         }) { return }
         // No coordinator to follow: the main-actor task runs on a later turn,
         // after the synchronous dismissal bookkeeping has unwound.
-        Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity) }
+        Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity, mismatched: mismatched) }
     }
 
-    private static func settleRelease(landscape: Bool?, scene: UIWindowScene, identity: UUID) {
+    private static func settleRelease(landscape: Bool?, scene: UIWindowScene, identity: UUID, mismatched: Bool) {
         submit(landscape: landscape, scene: scene, identity: identity, locksDirection: false, completedTransitions: [])
         restoreInteractivePopGesture(in: scene)
         // A dismissal is also where a rotation wedge forms; (re)arm every
@@ -881,6 +889,59 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
         // settleRelease only ever runs on the main actor (its callers hand it
         // there), as the AppDelegate's orientation mask already assumes.
         MainActor.assumeIsolated { PopGestureFallback.install(in: scene, source: "settleRelease") }
+        if mismatched { reassertOrientation(in: scene, identity: identity, followed: []) }
+    }
+
+    /// On device, one physical rotation repairs the wedged pop gesture
+    /// globally: rotate away and the gesture revives, rotate back and it
+    /// stays good until the next mismatched playback. The wedge is stale
+    /// orientation bookkeeping, and a completed rotation is what makes
+    /// UIKit redo it. A mismatched exit already asks for one rotation (the
+    /// return above), but when the interface is already back at the return
+    /// posture that request changes nothing and no rotation ever runs — so
+    /// once a mismatched playback has settled, re-assert the orientation
+    /// already in effect: one explicit geometry cycle in the shape of the
+    /// physical repair, asking for the current orientation so nothing
+    /// visibly moves.
+    private static func reassertOrientation(in scene: UIWindowScene, identity: UUID, followed: [UIViewControllerTransitionCoordinator]) {
+        guard requestID == identity else { return }
+        // Follow the return rotation first, like `submit` does: the cycle
+        // must run on a settled hierarchy, not inside the dismissal.
+        var controller = scene.keyWindow?.rootViewController
+        var transition: UIViewControllerTransitionCoordinator?
+        while let current = controller {
+            if let coordinator = current.transitionCoordinator,
+               !followed.contains(where: { ObjectIdentifier($0) == ObjectIdentifier(coordinator) }) {
+                transition = coordinator
+            }
+            controller = current.presentedViewController
+        }
+        if let transition, transition.animate(alongsideTransition: nil, completion: { _ in
+            Task { @MainActor in reassertOrientation(in: scene, identity: identity, followed: followed + [transition]) }
+        }) { return }
+        guard requestID == identity else { return }
+        let orientation = scene.interfaceOrientation
+        let mask: UIInterfaceOrientationMask
+        let name: String
+        switch orientation {
+        case .landscapeLeft: mask = .landscapeLeft; name = "landscapeLeft"
+        case .landscapeRight: mask = .landscapeRight; name = "landscapeRight"
+        case .portraitUpsideDown: mask = .portraitUpsideDown; name = "portraitUpsideDown"
+        default: mask = .portrait; name = "portrait"
+        }
+        UIView.performWithoutAnimation {
+            var controller = scene.keyWindow?.rootViewController
+            while let current = controller {
+                current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                controller = current.presentedViewController
+            }
+            // UIKit calls the error handler on a background queue; @Sendable
+            // keeps it off the main actor, as in `submit`.
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { @Sendable error in
+                Diagnostics.shared.record(.warning, "fallback", "orientation re-assertion refused: \(error.localizedDescription)")
+            }
+        }
+        Diagnostics.shared.record(.info, "fallback", "orientation re-assertion fired orientation=\(name) after mismatched playback")
     }
 
     /// UIKit disables the stack's interactive pop gesture for the duration of

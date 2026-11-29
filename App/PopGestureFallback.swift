@@ -32,7 +32,11 @@ import TVCore
 /// one per recognizer state transition and per guard exit — because the
 /// first device test of the uninstrumented version never fired at all and
 /// the log could not say which link (install, the failure requirement, or
-/// the scroll view's competing pan) had eaten the touch.
+/// the scroll view's competing pan) had eaten the touch. Build 59 also
+/// records at the touch level (`touchesBegan` and friends, `reset()`, and
+/// a `state` observer on the recognizer itself): build 58's lines hung on
+/// the action callback, which a sequence that never begins never calls,
+/// and its export showed install and attach lines and nothing else.
 @MainActor
 enum PopGestureFallback {
     /// The rightward distance a drag must cover before the fallback pops.
@@ -110,6 +114,9 @@ enum PopGestureFallback {
         private weak var requirementTarget: UIGestureRecognizer?
         private var fired = false
         private var maxTranslationX: CGFloat = 0
+        /// One touchesMoved line per touch sequence is enough to prove the
+        /// recognizer is being fed; the rest would flood the export.
+        private var loggedMove = false
 
         init(navigation: UINavigationController) {
             self.navigation = navigation
@@ -123,6 +130,45 @@ enum PopGestureFallback {
                 requirementTarget = system
                 require(toFail: system)
             }
+        }
+
+        // Touch-level instrumentation. Unlike the action callback below,
+        // these run on every path a touch can take through the recognizer —
+        // including the wedged one, where the recognizer is cancelled or
+        // failed out of `.possible` without ever beginning — so an export
+        // with no lines here means the touches never reached it at all.
+        override var state: UIGestureRecognizer.State {
+            didSet {
+                Diagnostics.shared.record(.info, "fallback", "edge pan state \(PopGestureFallback.stateName(oldValue)) -> \(PopGestureFallback.stateName(state)) requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state))")
+            }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            Diagnostics.shared.record(.info, "fallback", "edge pan touchesBegan nav=\(navigation.map { PopGestureFallback.pointerTag($0) } ?? "gone") state=\(PopGestureFallback.stateName(state)) requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state))")
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesMoved(touches, with: event)
+            guard !loggedMove else { return }
+            loggedMove = true
+            Diagnostics.shared.record(.info, "fallback", "edge pan touchesMoved nav=\(navigation.map { PopGestureFallback.pointerTag($0) } ?? "gone") state=\(PopGestureFallback.stateName(state)) requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state))")
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            Diagnostics.shared.record(.info, "fallback", "edge pan touchesEnded state=\(PopGestureFallback.stateName(state)) requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state)) maxTranslationX=\(Int(maxTranslationX))")
+            super.touchesEnded(touches, with: event)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            Diagnostics.shared.record(.info, "fallback", "edge pan touchesCancelled state=\(PopGestureFallback.stateName(state)) requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state)) maxTranslationX=\(Int(maxTranslationX))")
+            super.touchesCancelled(touches, with: event)
+        }
+
+        override func reset() {
+            super.reset()
+            loggedMove = false
+            Diagnostics.shared.record(.info, "fallback", "edge pan reset requirementTargetState=\(PopGestureFallback.stateName(requirementTarget?.state)) maxTranslationX=\(Int(maxTranslationX))")
         }
 
         @objc private func handle(_ gesture: UIScreenEdgePanGestureRecognizer) {
