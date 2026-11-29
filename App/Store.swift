@@ -246,9 +246,12 @@ import TVCore
         localSourceGroups = restoredGroups
         let loadedSubscriptions = LocalSourcePolicy.normalized(entries, groups: restoredGroups)
         subscriptions = loadedSubscriptions
-        let cloud = (try? Data(contentsOf: Self.cloudFile)).flatMap { try? JSONDecoder().decode(Subscription.self, from: $0) }.flatMap { CloudSources.accepts($0) ? $0 : nil }
-        cloudDocument = cloud
-        CloudSources.current = cloud
+        // Build 59: the author's built-in ("recommended") sources are
+        // removed. His subscription is neither loaded from the saved copy
+        // here nor fetched again (see `refreshCloudSources`), so
+        // `CloudSources.current` stays empty and no built-in adapter
+        // document is ever active.
+        cloudDocument = nil
         subscriptionAddress = ""
         if persistsChanges, let legacyAddress {
             if let legacy, copies[legacyAddress] != nil { try? Self.save(legacy, to: Self.file(for: entries[0])) }
@@ -1080,6 +1083,11 @@ import TVCore
     /// Fetches Yingxia's own subscription while a subscription works: at once when there is no copy, else
     /// every ten minutes at most. A failed fetch keeps the last copy.
     private func refreshCloudSources(force: Bool = false) {
+        // Build 59: the author's built-in ("recommended") sources are
+        // removed — his endpoint (`CloudSources.address`) is never
+        // requested again, and the saved copy is no longer loaded either.
+        // The viewer's own subscriptions and local library are untouched.
+        return
         guard extrasUnlocked, cloudFetch == nil else { return }
         if !force, cloudDocument != nil, let fetched = cloudFetchedAt, Date.now.timeIntervalSince(fetched) < 600 { return }
         let http = http, persists = persistsChanges

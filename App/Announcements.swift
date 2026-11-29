@@ -35,6 +35,11 @@ import TVCore
     /// Asks whether the feed changed at most every quarter hour (`force`, as pulling to refresh, asks anyway); an
     /// unchanged feed costs a 304 without a body. Between checks the saved copy decides (a message may have started).
     func check(force: Bool = false) async {
+        // Build 59: the author's message feed is no longer fetched
+        // (`MessageFeed.address` is never requested again), so nothing
+        // published on it — the "recommended source has moved" notice
+        // included — can pop up in the app again.
+        return
         guard !checking else { return }
         if !force, let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval { refresh(); return }
         checking = true
@@ -79,8 +84,10 @@ import TVCore
     private var seen: [String] { defaults.stringArray(forKey: Keys.seen) ?? [] }
 
     private func refresh() {
-        let next = feed.pending(for: build, seen: Set(seen))
-        if next != pending { pending = next }
+        // Build 59: messages already saved on the device stay listed on
+        // the Messages page, but none is ever surfaced as an alert or
+        // counted as unread again.
+        if !pending.isEmpty { pending = [] }
     }
 
     private enum Keys {
