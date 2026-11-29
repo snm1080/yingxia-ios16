@@ -3,7 +3,7 @@ import UIKit
 import ObjectiveC
 import TVCore
 
-/// Build 51/54 instrumentation ONLY: hunts whatever kills the detail page's
+/// Build 51/54/55 instrumentation ONLY: hunts whatever kills the detail page's
 /// swipe-back (the navigation stack's interactive pop gesture) after the
 /// player cover dismisses. It never changes a value or a behaviour; every
 /// hook only records into Diagnostics under the `gesture.probe` category.
@@ -32,6 +32,26 @@ import TVCore
 ///     time, and per-dump orientation / transitionCoordinator / recogniser
 ///     state fields (landscape-only failure is the prime suspect).
 ///
+/// Round 3 (build 55) adds, all lines prefixed `r3:` — round 2 proved the
+/// recogniser dies before its delegate's shouldBegin gate is ever consulted,
+/// so the suspects are now a competing recogniser and the failure-
+/// requirement adjudication traffic around the pop recogniser:
+///  7. A recogniser census inside every dump: every view in the key window
+///     (the window itself included) that carries gesture recognisers, each
+///     recogniser listed with class, state, enabled flag and delegate class.
+///  8. The transition delegate's three competition verdicts
+///     (shouldRequireFailureOf / shouldBeRequiredToFailBy /
+///     shouldRecognizeSimultaneouslyWith), recorded with both recognisers
+///     and their views; verdicts are passed through untouched (see the
+///     install notes for the not-implemented case).
+///  9. Touch arrival on the pop recogniser's real class
+///     (_UIParallaxTransitionPanGestureRecognizer — its touchesBegan
+///     override never reached round 2's base-class hook), identified by
+///     pointer against each stack's pop recogniser; plus translation /
+///     velocity snapshots on the state hook when the pop recogniser fails.
+/// 10. Per-dump geometry: the depth-2 stack's view frame/bounds/transform
+///     and the scene's effectiveGeometry orientation.
+///
 /// Threading: UIKit declarations are main-actor isolated in this module, so
 /// every hierarchy read sits in a @MainActor function. The hooks themselves
 /// can fire on any thread: they capture only values/references synchronously,
@@ -51,6 +71,14 @@ enum GestureProbe {
     private nonisolated(unsafe) static var r2Count = 0
     private static let r2Limit = 400
     private nonisolated static let shouldBeginSelector = NSSelectorFromString("gestureRecognizerShouldBegin:")
+
+    // Round-3 state.
+    private nonisolated(unsafe) static var r3Count = 0
+    private static let r3Limit = 400
+    private nonisolated static let touchesBeganSelector = #selector(UIGestureRecognizer.touchesBegan(_:with:))
+    private nonisolated static let requireFailureSelector = NSSelectorFromString("gestureRecognizer:shouldRequireFailureOfGestureRecognizer:")
+    private nonisolated static let requiredToFailBySelector = NSSelectorFromString("gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:")
+    private nonisolated static let simultaneousSelector = NSSelectorFromString("gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:")
 
     // MARK: - Arming & dismissal markers (called from PlayerOrientation / RootView)
 
@@ -81,6 +109,7 @@ enum GestureProbe {
         lastDismissAt = Date()
         writeCount = 0
         r2Count = 0
+        r3Count = 0
         stateLock.unlock()
         Diagnostics.shared.record(.info, "gesture.probe", "dismiss: onDismiss fired, dumps scheduled")
         dump(label: "+0s")
@@ -210,11 +239,20 @@ enum GestureProbe {
     nonisolated static func noteState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State) {
         guard recognizer is UIScreenEdgePanGestureRecognizer else { return }
         guard r2Gate() else { return }
+        // Round 3: when the recogniser dies, snapshot how far the pan had
+        // actually travelled — captured here, synchronously, because the
+        // recogniser resets before any async identification could read it.
+        var panText = ""
+        if newState == .failed || newState == .cancelled, let pan = recognizer as? UIPanGestureRecognizer {
+            let translation = pan.translation(in: nil)
+            let velocity = pan.velocity(in: nil)
+            panText = String(format: " trans=(%.0f,%.0f) vel=(%.0f,%.0f)", translation.x, translation.y, velocity.x, velocity.y)
+        }
         if Thread.isMainThread {
-            MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState) }
+            MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState, panText: panText) }
         } else {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState) }
+                MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState, panText: panText) }
             }
         }
     }
@@ -244,17 +282,103 @@ enum GestureProbe {
             "r2: touch pop nav=\(pointer(nav)) point=\(point)\(eventTimeText())")
     }
 
-    @MainActor private static func identifyAndLogState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State) {
+    @MainActor private static func identifyAndLogState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State, panText: String = "") {
         guard let nav = findNav(for: recognizer) else { return }
         let level: LogLevel = (newState == .failed || newState == .cancelled) ? .warning : .info
         Diagnostics.shared.record(level, "gesture.probe",
-            "r2: state pop nav=\(pointer(nav)) state=\(stateName(newState))(\(newState.rawValue))\(eventTimeText())")
+            "r2: state pop nav=\(pointer(nav)) state=\(stateName(newState))(\(newState.rawValue))\(panText)\(eventTimeText())")
     }
 
     @MainActor private static func identifyAndLogShouldBegin(recognizer: UIGestureRecognizer, result: Bool) {
         guard let nav = findNav(for: recognizer) else { return }
         Diagnostics.shared.record(result ? .debug : .warning, "gesture.probe",
             "r2: shouldBegin pop nav=\(pointer(nav)) result=\(result)\(eventTimeText())")
+    }
+
+    // MARK: - Round 3: touches on the real pop class, competition verdicts
+
+    /// The three delegate adjudications recorded by the competition hooks.
+    enum CompetitionKind {
+        case requireFailure, requiredToFailBy, simultaneous
+        var label: String {
+            switch self {
+            case .requireFailure: return "shouldRequireFailureOf"
+            case .requiredToFailBy: return "shouldBeRequiredToFailBy"
+            case .simultaneous: return "shouldRecognizeSimultaneously"
+            }
+        }
+    }
+
+    /// Round-3 event gate: same shape as r2Gate, its own counter and cap.
+    private nonisolated static func r3Gate() -> Bool {
+        stateLock.lock()
+        let isArmed = armed
+        stateLock.unlock()
+        guard isArmed else { return false }
+        stateLock.lock()
+        r3Count += 1
+        let count = r3Count
+        stateLock.unlock()
+        guard count <= r3Limit else { return false }
+        if count == r3Limit {
+            Diagnostics.shared.record(.warning, "gesture.probe", "r3: event log cap reached, further r3 events not recorded")
+        }
+        return true
+    }
+
+    /// Called from the parallax-class touchesBegan shim, after the original
+    /// implementation ran. No class pre-filter: that shim sits on the pop
+    /// recogniser's own class only, and identification below is by pointer
+    /// against each stack's pop recogniser (the round-2 screen-edge filter
+    /// is exactly what starved the touch lines last round). The start point
+    /// is captured synchronously — touch objects are recycled after return.
+    nonisolated static func noteTouchesR3(recognizer: UIGestureRecognizer, touches: Set<UITouch>) {
+        guard r3Gate() else { return }
+        let point = touches.first.map { touch in
+            let location = touch.location(in: nil)
+            return String(format: "(%.0f,%.0f)", location.x, location.y)
+        } ?? "nil"
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, point: point) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, point: point) }
+            }
+        }
+    }
+
+    @MainActor private static func identifyAndLogTouchR3(recognizer: UIGestureRecognizer, point: String) {
+        let nav = findNav(for: recognizer)
+        let isParallax = String(describing: type(of: recognizer)) == "_UIParallaxTransitionPanGestureRecognizer"
+        guard nav != nil || isParallax else { return }
+        Diagnostics.shared.record(.info, "gesture.probe",
+            "r3: touch pop nav=\(nav.map { pointer($0) } ?? "unmatched") recog=\(pointer(recognizer)) point=\(point)\(eventTimeText())")
+    }
+
+    /// Called synchronously from the competition shims, after the verdict is
+    /// known. The shim has already returned that verdict to UIKit untouched;
+    /// this only records it. Both recognisers' class and view class names
+    /// are captured synchronously; stack identification happens on the main
+    /// actor, as everywhere else in this probe.
+    nonisolated static func noteCompetition(kind: CompetitionKind, recognizer: UIGestureRecognizer, other: UIGestureRecognizer, result: Bool) {
+        guard r3Gate() else { return }
+        let recogDesc = "\(String(describing: type(of: recognizer)))@\(recognizer.view.map { String(describing: type(of: $0)) } ?? "nil")"
+        let otherDesc = "\(String(describing: type(of: other)))@\(other.view.map { String(describing: type(of: $0)) } ?? "nil")"
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, recogDesc: recogDesc, otherDesc: otherDesc, result: result) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, recogDesc: recogDesc, otherDesc: otherDesc, result: result) }
+            }
+        }
+    }
+
+    @MainActor private static func identifyAndLogCompetition(kind: CompetitionKind, recognizer: UIGestureRecognizer, recogDesc: String, otherDesc: String, result: Bool) {
+        let nav = findNav(for: recognizer)
+        let isParallax = String(describing: type(of: recognizer)) == "_UIParallaxTransitionPanGestureRecognizer"
+        guard nav != nil || isParallax else { return }
+        Diagnostics.shared.record(result ? .info : .debug, "gesture.probe",
+            "r3: competition \(kind.label) pop nav=\(nav.map { pointer($0) } ?? "unmatched") recog=\(recogDesc) other=\(otherDesc) result=\(result)\(eventTimeText())")
     }
 
     /// Exact identification by enumeration: the navigation controller in the
@@ -354,6 +478,25 @@ enum GestureProbe {
         // Round 2 scene state + left-edge hit tests + window subview census.
         Diagnostics.shared.record(.info, "gesture.probe",
             "r2: dump \(label): orientation=\(orientationName(window.windowScene?.interfaceOrientation))")
+        // Round 3 geometry: the depth-2 stack's view geometry (a stuck
+        // transform or frame left by the rotation round-trip would poison
+        // the recogniser's internal maths while every round-2 field reads
+        // clean) and the scene's effective-geometry orientation.
+        let sceneOrientation = window.windowScene.map { orientationName($0.effectiveGeometry.interfaceOrientation) } ?? "unavailable"
+        if let nav2 = navs.first(where: { $0.viewControllers.count == 2 }), let view2 = nav2.viewIfLoaded {
+            let frame = view2.frame
+            let bounds = view2.bounds
+            let transform = view2.transform
+            Diagnostics.shared.record(.info, "gesture.probe",
+                "r3: dump \(label): geometry nav2=\(pointer(nav2)) "
+                + "frame=(\(Int(frame.origin.x)),\(Int(frame.origin.y)),\(Int(frame.width))x\(Int(frame.height))) "
+                + "bounds=(\(Int(bounds.origin.x)),\(Int(bounds.origin.y)),\(Int(bounds.width))x\(Int(bounds.height))) "
+                + String(format: "transform=(%.2f,%.2f,%.2f,%.2f,%.1f,%.1f)", transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty)
+                + " sceneOrientation=\(sceneOrientation)")
+        } else {
+            Diagnostics.shared.record(.info, "gesture.probe",
+                "r3: dump \(label): geometry nav2=none sceneOrientation=\(sceneOrientation)")
+        }
         let midY = window.bounds.height / 2
         for x in [2.0, 10.0, 20.0] {
             if let hit = window.hitTest(CGPoint(x: x, y: midY), with: nil) {
@@ -376,12 +519,46 @@ enum GestureProbe {
         }
         Diagnostics.shared.record(.info, "gesture.probe",
             "r2: dump \(label): windowSubviews count=\(window.subviews.count): \(subviews.joined(separator: " "))")
+        // Round 3 recogniser census: every view in the window — the window
+        // itself first, then the hierarchy (which contains the root hosting
+        // view and every stack's view) — that carries recognisers. A player
+        // pan recogniser left attached to a surviving view after a landscape
+        // dismissal shows up here as an extra entry versus the baseline
+        // census. Census lines are dump lines: they do not consume the
+        // per-cycle event caps, but each dump's census is itself capped so a
+        // pathological hierarchy cannot flood the Diagnostics ring.
+        var censusCount = 0
+        let censusCap = 150
+        func census(_ view: UIView, depth: Int) {
+            if let recognizers = view.gestureRecognizers, !recognizers.isEmpty {
+                if censusCount < censusCap {
+                    let entries = recognizers.map { recognizer in
+                        "\(String(describing: type(of: recognizer)))(state=\(stateName(recognizer.state)),en=\(recognizer.isEnabled ? 1 : 0),del=\(recognizer.delegate.map { String(describing: type(of: $0)) } ?? "nil"))"
+                    }
+                    Diagnostics.shared.record(.info, "gesture.probe",
+                        "r3: census \(label): \(String(describing: type(of: view)))@\(shortPointer(view)) [\(entries.joined(separator: ", "))]")
+                } else if censusCount == censusCap {
+                    Diagnostics.shared.record(.warning, "gesture.probe",
+                        "r3: census \(label): truncated at \(censusCap) view lines")
+                }
+                censusCount += 1
+            }
+            guard depth < 48 else { return }
+            for subview in view.subviews { census(subview, depth: depth + 1) }
+        }
+        census(window, depth: 0)
     }
 
     // MARK: - Identities
 
     private nonisolated static func pointer(_ object: AnyObject) -> String {
         String(describing: Unmanaged.passUnretained(object).toOpaque())
+    }
+
+    /// Last 6 hex digits of the pointer — enough to tell views apart inside
+    /// one census without drowning the line.
+    private nonisolated static func shortPointer(_ object: AnyObject) -> String {
+        String(pointer(object).suffix(6))
     }
 
     @MainActor private static func name(_ controller: UIViewController?) -> String {
@@ -403,6 +580,8 @@ enum GestureProbe {
         installIsEnabledHook()
         installRecognizerHooks()
         installShouldBeginHook()
+        installParallaxTouchHook()
+        installCompetitionHooks()
     }
 
     private nonisolated static func installIsEnabledHook() {
@@ -476,6 +655,127 @@ enum GestureProbe {
         guard let fn else { return true }
         return fn(delegate, shouldBeginSelector, recognizer)
     }
+
+    // MARK: - Round 3 hook installation
+
+    private typealias TouchesBeganFunction = @convention(c) (AnyObject, Selector, NSSet, UIEvent) -> Void
+    private nonisolated(unsafe) static var originalParallaxTouchesBegan: TouchesBeganFunction?
+
+    /// Round 3: touchesBegan on the pop recogniser's real class. Round 2's
+    /// base-class swizzle never saw the pop recogniser's touches — the
+    /// private parallax subclass overrides touchesBegan and does not reach
+    /// the base implementation. If (and only if) the subclass carries a
+    /// distinct override, its IMP is replaced by the shim's, with the
+    /// original saved and invoked first from the shim: delivery semantics
+    /// untouched, arrival recorded afterwards. When the subclass merely
+    /// inherits the base implementation, the base-class hook already covers
+    /// it and nothing is installed here.
+    private nonisolated static func installParallaxTouchHook() {
+        guard let cls = NSClassFromString("_UIParallaxTransitionPanGestureRecognizer") else {
+            Diagnostics.shared.record(.warning, "gesture.probe",
+                "r3: parallax touchesBegan hook unavailable: _UIParallaxTransitionPanGestureRecognizer class not found")
+            return
+        }
+        guard let baseMethod = class_getInstanceMethod(UIGestureRecognizer.self, touchesBeganSelector),
+              let subMethod = class_getInstanceMethod(cls, touchesBeganSelector) else {
+            Diagnostics.shared.record(.error, "gesture.probe", "r3: parallax touchesBegan hook install FAILED: method not found")
+            return
+        }
+        guard method_getImplementation(subMethod) != method_getImplementation(baseMethod) else {
+            Diagnostics.shared.record(.info, "gesture.probe",
+                "r3: parallax touchesBegan hook: no distinct subclass override (inherits the base implementation); base-class hook path applies")
+            return
+        }
+        guard let shimMethod = class_getInstanceMethod(GestureProbeParallaxTouchShim.self, #selector(GestureProbeParallaxTouchShim.gestureProbeParallax_touchesBegan(_:with:))) else {
+            Diagnostics.shared.record(.error, "gesture.probe", "r3: parallax touchesBegan hook install FAILED: shim method not found")
+            return
+        }
+        originalParallaxTouchesBegan = unsafeBitCast(method_getImplementation(subMethod), to: TouchesBeganFunction.self)
+        method_setImplementation(subMethod, method_getImplementation(shimMethod))
+        Diagnostics.shared.record(.info, "gesture.probe",
+            "r3: hook installed on _UIParallaxTransitionPanGestureRecognizer.touchesBegan")
+    }
+
+    /// Invoked from the parallax shim (running on the recogniser instance):
+    /// calls the saved original touchesBegan implementation.
+    nonisolated static func runOriginalParallaxTouchesBegan(_ recognizer: AnyObject, _ touches: Set<UITouch>, _ event: UIEvent) {
+        stateLock.lock()
+        let fn = originalParallaxTouchesBegan
+        stateLock.unlock()
+        fn?(recognizer, touchesBeganSelector, touches as NSSet, event)
+    }
+
+    private typealias CompetitionFunction = @convention(c) (AnyObject, Selector, UIGestureRecognizer, UIGestureRecognizer) -> Bool
+    private nonisolated(unsafe) static var originalRequireFailure: CompetitionFunction?
+    private nonisolated(unsafe) static var originalRequiredToFailBy: CompetitionFunction?
+    private nonisolated(unsafe) static var originalSimultaneous: CompetitionFunction?
+
+    /// Round 3: the transition delegate's competition verdicts, installed
+    /// with the same IMP technique as shouldBegin. Where the delegate class
+    /// implements a callback, the shim invokes the saved original and
+    /// returns its verdict untouched. Where it does not implement one,
+    /// UIKit's verdict is the protocol default (NO); a default-NO shim is
+    /// added so the consultation itself becomes observable — the verdict
+    /// UIKit receives is NO either way, so adjudication cannot change.
+    private nonisolated static func installCompetitionHooks() {
+        guard let cls = NSClassFromString("_UINavigationInteractiveTransition") ?? NSClassFromString("UINavigationInteractiveTransition") else {
+            Diagnostics.shared.record(.warning, "gesture.probe",
+                "r3: competition hooks unavailable: _UINavigationInteractiveTransition class not found")
+            return
+        }
+        installCompetitionHook(cls: cls, kind: .requireFailure, selector: requireFailureSelector,
+                               shimSelector: #selector(GestureProbeCompetitionShim.gestureProbe_shouldRequireFailureOf(_:_:)))
+        installCompetitionHook(cls: cls, kind: .requiredToFailBy, selector: requiredToFailBySelector,
+                               shimSelector: #selector(GestureProbeCompetitionShim.gestureProbe_shouldBeRequiredToFailBy(_:_:)))
+        installCompetitionHook(cls: cls, kind: .simultaneous, selector: simultaneousSelector,
+                               shimSelector: #selector(GestureProbeCompetitionShim.gestureProbe_shouldRecognizeSimultaneously(_:_:)))
+    }
+
+    private nonisolated static func installCompetitionHook(cls: AnyClass, kind: CompetitionKind, selector: Selector, shimSelector: Selector) {
+        let selectorName = NSStringFromSelector(selector)
+        guard let shimMethod = class_getInstanceMethod(GestureProbeCompetitionShim.self, shimSelector) else {
+            Diagnostics.shared.record(.error, "gesture.probe", "r3: competition hook install FAILED (\(selectorName)): shim method not found")
+            return
+        }
+        let shimIMP = method_getImplementation(shimMethod)
+        if let original = class_getInstanceMethod(cls, selector) {
+            setOriginalCompetition(kind, unsafeBitCast(method_getImplementation(original), to: CompetitionFunction.self))
+            method_setImplementation(original, shimIMP)
+            Diagnostics.shared.record(.info, "gesture.probe",
+                "r3: hook installed on _UINavigationInteractiveTransition.\(selectorName)")
+        } else {
+            let added = class_addMethod(cls, selector, shimIMP, "B32@0:8@16@24")
+            Diagnostics.shared.record(.warning, "gesture.probe",
+                "r3: competition hook: \(selectorName) not implemented by delegate class; default-NO shim \(added ? "added" : "add FAILED"), verdict unchanged")
+        }
+    }
+
+    private nonisolated static func setOriginalCompetition(_ kind: CompetitionKind, _ fn: CompetitionFunction) {
+        stateLock.lock()
+        switch kind {
+        case .requireFailure: originalRequireFailure = fn
+        case .requiredToFailBy: originalRequiredToFailBy = fn
+        case .simultaneous: originalSimultaneous = fn
+        }
+        stateLock.unlock()
+    }
+
+    /// Invoked from the competition shims (running on a transition
+    /// instance): the saved original verdict, or the protocol default NO
+    /// when the delegate class never implemented the callback.
+    nonisolated static func runOriginalCompetition(_ kind: CompetitionKind, _ delegate: AnyObject, _ recognizer: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
+        stateLock.lock()
+        let fn: CompetitionFunction?
+        let selector: Selector
+        switch kind {
+        case .requireFailure: fn = originalRequireFailure; selector = requireFailureSelector
+        case .requiredToFailBy: fn = originalRequiredToFailBy; selector = requiredToFailBySelector
+        case .simultaneous: fn = originalSimultaneous; selector = simultaneousSelector
+        }
+        stateLock.unlock()
+        guard let fn else { return false }
+        return fn(delegate, selector, recognizer, other)
+    }
 }
 
 /// Implementation donor for the shouldBegin swizzle: its method's IMP is
@@ -487,6 +787,48 @@ private final class GestureProbeShouldBeginShim: NSObject {
     @objc func gestureProbeShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
         let result = GestureProbe.runOriginalShouldBegin(self, recognizer)
         GestureProbe.noteShouldBegin(recognizer: recognizer, result: result)
+        return result
+    }
+}
+
+/// Implementation donor for the round-3 touchesBegan hook: its method's IMP
+/// is installed over _UIParallaxTransitionPanGestureRecognizer's own
+/// touchesBegan override. Running on the recogniser instance, it invokes
+/// the saved original first (touch delivery untouched), then records the
+/// arrival. Never instantiated.
+private final class GestureProbeParallaxTouchShim: NSObject {
+    @objc func gestureProbeParallax_touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        GestureProbe.runOriginalParallaxTouchesBegan(self, touches, event)
+        // This IMP is only ever installed on the parallax recogniser class,
+        // so the instance behind `self` IS the recogniser.
+        let recognizer = unsafeBitCast(self, to: UIGestureRecognizer.self)
+        GestureProbe.noteTouchesR3(recognizer: recognizer, touches: touches)
+    }
+}
+
+/// Implementation donor for the round-3 competition hooks: one method per
+/// delegate adjudication, each IMP installed over (or, when the delegate
+/// class never implemented the callback, added to)
+/// _UINavigationInteractiveTransition. Running on the transition instance,
+/// each invokes the saved original — or returns the protocol default NO
+/// when there was no original — records the verdict, and returns it
+/// unchanged. Never instantiated.
+private final class GestureProbeCompetitionShim: NSObject {
+    @objc func gestureProbe_shouldRequireFailureOf(_ recognizer: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
+        let result = GestureProbe.runOriginalCompetition(.requireFailure, self, recognizer, other)
+        GestureProbe.noteCompetition(kind: .requireFailure, recognizer: recognizer, other: other, result: result)
+        return result
+    }
+
+    @objc func gestureProbe_shouldBeRequiredToFailBy(_ recognizer: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
+        let result = GestureProbe.runOriginalCompetition(.requiredToFailBy, self, recognizer, other)
+        GestureProbe.noteCompetition(kind: .requiredToFailBy, recognizer: recognizer, other: other, result: result)
+        return result
+    }
+
+    @objc func gestureProbe_shouldRecognizeSimultaneously(_ recognizer: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
+        let result = GestureProbe.runOriginalCompetition(.simultaneous, self, recognizer, other)
+        GestureProbe.noteCompetition(kind: .simultaneous, recognizer: recognizer, other: other, result: result)
         return result
     }
 }
