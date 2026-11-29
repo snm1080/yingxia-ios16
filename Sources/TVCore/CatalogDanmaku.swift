@@ -144,6 +144,48 @@ public enum CatalogDanmakuMatcher {
         return String(simplified.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
+
+    /// The title automatic danmaku matching should search and compare by.
+    /// Channel-shaped works (a satellite channel, a CCTV channel) carry the
+    /// station's name as their video name, and searching by it can only ever
+    /// find other things named after the station - a New Year concert instead
+    /// of the programme actually playing. For those, the real programme name
+    /// lives in the episode name behind its broadcast stamp, so search by
+    /// that. Every other work keeps its video name, exactly as before.
+    public static func matchTitle(videoName: String, episodeName: String) -> String {
+        guard isChannelName(videoName), let programme = programmeName(in: episodeName) else { return videoName }
+        return programme
+    }
+
+    /// Conservative station shapes only: a name ending in 卫视, a CCTV-n name,
+    /// or a name beginning with 央视. Anything else is treated as a real title.
+    private static func isChannelName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("卫视") || trimmed.hasPrefix("央视") { return true }
+        return trimmed.range(of: #"^CCTV[-\s]?\d+"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The programme name inside a channel episode name, after its leading
+    /// broadcast stamp ("11-29 14:54 非诚勿扰", "2026-11-29 20:00 歌手2026",
+    /// date-only forms included). Without the stamp there is no reliable way
+    /// to tell a programme name from an episode label, so nothing is taken;
+    /// a remainder that is empty or a bare episode ordinal is not a name.
+    private static func programmeName(in episodeName: String) -> String? {
+        let name = episodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\s+"#
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+              match.range.length > 0 else { return nil }
+        let rest = (name as NSString).substring(from: match.range.length)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rest.isEmpty else { return nil }
+        if rest.range(of: #"^第\s*[0-9零一二三四五六七八九十百千]+\s*[集期]$"#, options: .regularExpression) != nil { return nil }
+        // A stamp-only episode name backtracks the pattern into leaving the
+        // clock (or a second date) as the remainder; that is not a name.
+        if rest.range(of: #"^\d{1,2}:\d{2}(?::\d{2})?$"#, options: .regularExpression) != nil { return nil }
+        if rest.range(of: #"^(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}$"#, options: .regularExpression) != nil { return nil }
+        return rest
+    }
 }
 
 /// Dandanplay's requests for this app are few and shared by every install. Once they are used up it answers

@@ -368,7 +368,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         for source in await service.sources() {
             guard active == generation, !Task.isCancelled, catalog.enabled, !catalog.selection.hasExplicitChoice else { return }
             do {
-                let results = try await service.search(context.videoName, source: source)
+                let results = try await service.search(context.danmakuMatchTitle, source: source)
                 answered = true
                 guard active == generation, !Task.isCancelled, catalog.enabled, !catalog.selection.hasExplicitChoice else { return }
                 let matches = NativeDanmakuCatalogResult.automaticCandidates(in: results, context: context)
@@ -615,7 +615,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
               NativeDanmakuCatalog.isEnabled(source) else { return .missed }
         func current() -> Bool { active == generation && !Task.isCancelled && catalog.enabled && !catalog.selection.hasExplicitChoice }
         do {
-            let results = try await service.search(context.videoName, source: source)
+            let results = try await service.search(context.danmakuMatchTitle, source: source)
             guard current() else { return .missed }
             let remembered = results.first { result in
                 (!memory.animeID.isEmpty && result.animeID == memory.animeID) ||

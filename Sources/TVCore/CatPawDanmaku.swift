@@ -110,7 +110,7 @@ public enum CatPawDanmaku {
             var params = params
             if let owner {
                 params["catDanmakuOwner"] = owner; params["catDanmakuGeneration"] = String(generation)
-                params["danmakuTitle"] = context.videoName; params["danmakuEpisode"] = context.episodeName
+                params["danmakuTitle"] = context.danmakuMatchTitle; params["danmakuEpisode"] = context.episodeName
                 params["danmakuFlag"] = context.episodeFlag
             }
             let response = try await client.catPawRequest(params)
@@ -161,7 +161,7 @@ public enum CatPawDanmaku {
 
     static func comments(for context: PlaybackHistoryContext, source: String, http: DanmakuHTTP, matchingShare: Bool = false, owner: String? = nil,
                          ask: @Sendable ([String: String]) async throws -> [String: JSONValue]) async -> AutomaticDanmakuResult? {
-        let params = ["catDanmaku": "1", "name": matchingShare ? MediaDanmakuIdentity.title(context.videoName) : context.videoName,
+        let params = ["catDanmaku": "1", "name": matchingShare ? MediaDanmakuIdentity.title(context.danmakuMatchTitle) : context.danmakuMatchTitle,
                       "episode": matchingShare ? MediaDanmakuIdentity.episode(context.episodeName) : context.episodeName]
         var answer: [String: JSONValue] = [:]
         // The bundle sends its address about a second after the play; the host says when one may still come.

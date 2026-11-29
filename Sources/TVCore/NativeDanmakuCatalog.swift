@@ -82,6 +82,9 @@ public struct NativeDanmakuCatalogResult: Identifiable, Sendable {
     /// Public/aggregate catalogs decorate the work name with edition evidence.
     /// Preserve that evidence for automatic matching; manual search keeps title.
     public func matchesAutomatically(_ context: PlaybackHistoryContext) -> Bool {
+        // Channel-shaped works are searched by their extracted programme
+        // name, so candidates are compared against that same title.
+        let wantedTitle = context.danmakuMatchTitle
         var candidate = title
         let pattern = #"^(.+?)\((\d{4})\)【([^】]+)】from\s+(\S+)$"#
         if let expression = try? NSRegularExpression(pattern: pattern),
@@ -98,13 +101,13 @@ public struct NativeDanmakuCatalogResult: Identifiable, Sendable {
                category.range(of: "电影|電影|剧场版|劇場版|movie|film", options: [.regularExpression, .caseInsensitive]) != nil { return false }
             let seasons = Set(([LocalDetailEpisodeNumbers.numbers(candidate).season] +
                 ["season", "seasonNumber", "season_number", "Season", "SeasonNumber"].map { raw.object?[$0]?.int }).compactMap { $0 })
-            let wanted = Set([LocalDetailEpisodeNumbers.numbers(context.videoName).season,
+            let wanted = Set([LocalDetailEpisodeNumbers.numbers(wantedTitle).season,
                               LocalDetailEpisodeNumbers.numbers(context.episodeName).season].compactMap { $0 })
             guard seasons.count <= 1, wanted.count <= 1 else { return false }
             if let season = seasons.first, season != (wanted.first ?? 1) { return false }
             if let wanted = wanted.first, wanted > 1, seasons.first != wanted { return false }
         }
-        return CatalogDanmakuMatcher.normalized(candidate) == CatalogDanmakuMatcher.normalized(context.videoName)
+        return CatalogDanmakuMatcher.normalized(candidate) == CatalogDanmakuMatcher.normalized(wantedTitle)
     }
 }
 
@@ -376,7 +379,7 @@ public struct NativeDanmakuCatalog: Sendable {
         if source.publicCatalog {
             _ = try await route("/danmuput", params: ["id": episode.id, "url": episode.url ?? ""])
             guard let context, let binding else { throw TVError.unsupported("来源已改变") }
-            let response = try await binding.request(["catDanmaku": "1", "name": context.videoName, "episode": context.episodeName])
+            let response = try await binding.request(["catDanmaku": "1", "name": context.danmakuMatchTitle, "episode": context.episodeName])
             guard let url = response["url"]?.string else { throw TVError.unsupported("来源没有返回弹幕地址") }
             return url
         }

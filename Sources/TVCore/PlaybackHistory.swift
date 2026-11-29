@@ -52,6 +52,11 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
         return parts.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
     }
     public var id: String { EpisodeSkipSettings.scope(origin: origin, source: sourceKey, video: videoID) }
+    /// The title automatic danmaku matching searches and compares by. For
+    /// channel-shaped works this is the programme name inside the episode
+    /// name; for everything else it is the video name itself. Playback,
+    /// history and display keep using `videoName` untouched.
+    public var danmakuMatchTitle: String { CatalogDanmakuMatcher.matchTitle(videoName: videoName, episodeName: episodeName) }
 
     /// App-owned code updates use new version paths. The record ID remains the provider identity;
     /// keep the original origin on each context for resolving relative assets and recovering covers.
