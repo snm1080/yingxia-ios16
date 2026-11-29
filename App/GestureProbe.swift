@@ -239,20 +239,11 @@ enum GestureProbe {
     nonisolated static func noteState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State) {
         guard recognizer is UIScreenEdgePanGestureRecognizer else { return }
         guard r2Gate() else { return }
-        // Round 3: when the recogniser dies, snapshot how far the pan had
-        // actually travelled — captured here, synchronously, because the
-        // recogniser resets before any async identification could read it.
-        var panText = ""
-        if newState == .failed || newState == .cancelled, let pan = recognizer as? UIPanGestureRecognizer {
-            let translation = pan.translation(in: nil)
-            let velocity = pan.velocity(in: nil)
-            panText = String(format: " trans=(%.0f,%.0f) vel=(%.0f,%.0f)", translation.x, translation.y, velocity.x, velocity.y)
-        }
         if Thread.isMainThread {
-            MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState, panText: panText) }
+            MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState) }
         } else {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState, panText: panText) }
+                MainActor.assumeIsolated { identifyAndLogState(recognizer: recognizer, newState: newState) }
             }
         }
     }
@@ -282,8 +273,19 @@ enum GestureProbe {
             "r2: touch pop nav=\(pointer(nav)) point=\(point)\(eventTimeText())")
     }
 
-    @MainActor private static func identifyAndLogState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State, panText: String = "") {
+    @MainActor private static func identifyAndLogState(recognizer: UIGestureRecognizer, newState: UIGestureRecognizer.State) {
         guard let nav = findNav(for: recognizer) else { return }
+        // Round 3: when the recogniser dies, snapshot how far the pan had
+        // actually travelled. Read here on the main actor (UIKit values are
+        // main-actor isolated in this module); setState: fires during
+        // main-thread gesture processing, so on the realistic path this
+        // still reads the values before the recogniser resets.
+        var panText = ""
+        if newState == .failed || newState == .cancelled, let pan = recognizer as? UIPanGestureRecognizer {
+            let translation = pan.translation(in: nil)
+            let velocity = pan.velocity(in: nil)
+            panText = String(format: " trans=(%.0f,%.0f) vel=(%.0f,%.0f)", translation.x, translation.y, velocity.x, velocity.y)
+        }
         let level: LogLevel = (newState == .failed || newState == .cancelled) ? .warning : .info
         Diagnostics.shared.record(level, "gesture.probe",
             "r2: state pop nav=\(pointer(nav)) state=\(stateName(newState))(\(newState.rawValue))\(panText)\(eventTimeText())")
@@ -331,52 +333,53 @@ enum GestureProbe {
     /// recogniser's own class only, and identification below is by pointer
     /// against each stack's pop recogniser (the round-2 screen-edge filter
     /// is exactly what starved the touch lines last round). The start point
-    /// is captured synchronously — touch objects are recycled after return.
+    /// is read on the main actor, like round 2's touch path — UITouch
+    /// locations are main-actor isolated in this module.
     nonisolated static func noteTouchesR3(recognizer: UIGestureRecognizer, touches: Set<UITouch>) {
         guard r3Gate() else { return }
-        let point = touches.first.map { touch in
-            let location = touch.location(in: nil)
-            return String(format: "(%.0f,%.0f)", location.x, location.y)
-        } ?? "nil"
         if Thread.isMainThread {
-            MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, point: point) }
+            MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, touches: touches) }
         } else {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, point: point) }
+                MainActor.assumeIsolated { identifyAndLogTouchR3(recognizer: recognizer, touches: touches) }
             }
         }
     }
 
-    @MainActor private static func identifyAndLogTouchR3(recognizer: UIGestureRecognizer, point: String) {
+    @MainActor private static func identifyAndLogTouchR3(recognizer: UIGestureRecognizer, touches: Set<UITouch>) {
         let nav = findNav(for: recognizer)
         let isParallax = String(describing: type(of: recognizer)) == "_UIParallaxTransitionPanGestureRecognizer"
         guard nav != nil || isParallax else { return }
+        let point = touches.first.map { touch in
+            let location = touch.location(in: nil)
+            return String(format: "(%.0f,%.0f)", location.x, location.y)
+        } ?? "nil"
         Diagnostics.shared.record(.info, "gesture.probe",
             "r3: touch pop nav=\(nav.map { pointer($0) } ?? "unmatched") recog=\(pointer(recognizer)) point=\(point)\(eventTimeText())")
     }
 
     /// Called synchronously from the competition shims, after the verdict is
     /// known. The shim has already returned that verdict to UIKit untouched;
-    /// this only records it. Both recognisers' class and view class names
-    /// are captured synchronously; stack identification happens on the main
-    /// actor, as everywhere else in this probe.
+    /// this only records it. All UIKit reads (the recognisers' views
+    /// included) happen in the main-actor identification, as everywhere else
+    /// in this probe.
     nonisolated static func noteCompetition(kind: CompetitionKind, recognizer: UIGestureRecognizer, other: UIGestureRecognizer, result: Bool) {
         guard r3Gate() else { return }
-        let recogDesc = "\(String(describing: type(of: recognizer)))@\(recognizer.view.map { String(describing: type(of: $0)) } ?? "nil")"
-        let otherDesc = "\(String(describing: type(of: other)))@\(other.view.map { String(describing: type(of: $0)) } ?? "nil")"
         if Thread.isMainThread {
-            MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, recogDesc: recogDesc, otherDesc: otherDesc, result: result) }
+            MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, other: other, result: result) }
         } else {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, recogDesc: recogDesc, otherDesc: otherDesc, result: result) }
+                MainActor.assumeIsolated { identifyAndLogCompetition(kind: kind, recognizer: recognizer, other: other, result: result) }
             }
         }
     }
 
-    @MainActor private static func identifyAndLogCompetition(kind: CompetitionKind, recognizer: UIGestureRecognizer, recogDesc: String, otherDesc: String, result: Bool) {
+    @MainActor private static func identifyAndLogCompetition(kind: CompetitionKind, recognizer: UIGestureRecognizer, other: UIGestureRecognizer, result: Bool) {
         let nav = findNav(for: recognizer)
         let isParallax = String(describing: type(of: recognizer)) == "_UIParallaxTransitionPanGestureRecognizer"
         guard nav != nil || isParallax else { return }
+        let recogDesc = "\(String(describing: type(of: recognizer)))@\(recognizer.view.map { String(describing: type(of: $0)) } ?? "nil")"
+        let otherDesc = "\(String(describing: type(of: other)))@\(other.view.map { String(describing: type(of: $0)) } ?? "nil")"
         Diagnostics.shared.record(result ? .info : .debug, "gesture.probe",
             "r3: competition \(kind.label) pop nav=\(nav.map { pointer($0) } ?? "unmatched") recog=\(recogDesc) other=\(otherDesc) result=\(result)\(eventTimeText())")
     }
