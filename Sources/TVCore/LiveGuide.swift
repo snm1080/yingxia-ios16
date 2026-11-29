@@ -138,7 +138,13 @@ public actor LiveGuideStore {
     public func programs(source: LiveSource, channel: Channel, date: Date, http: HTTPClient = HTTPClient()) async throws -> [LiveProgram] {
         let key = source.id + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
         if let cached = cache[key] { return cached }
-        guard let url = LiveGuide.epgURL(source: source, channel: channel, date: date) else { return [] }
+        guard var url = LiveGuide.epgURL(source: source, channel: channel, date: date) else { return [] }
+        #if os(iOS) || os(tvOS)
+        // The template's host is the bundle address the entry was written
+        // against; relocate it to the port the bundle listens on now (#485).
+        if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
+           let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
+        #endif
         let (data, _) = try await http.get(url, headers: source.headers)
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs

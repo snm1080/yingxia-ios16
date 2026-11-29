@@ -849,7 +849,52 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
         guard self.presentationID === presentationID else { return }
         self.presentationID = nil; hasAppeared = false; requestedLandscape = nil
         mask = browsingMask
-        request(landscape: UIDevice.current.userInterfaceIdiom == .phone ? false : presentationID.returnLandscape)
+        // State teardown is immediate, but the geometry commit waits until the
+        // cover's dismissal transition has settled. Submitting it from inside
+        // onDismiss races that transition, and the restoration UIKit performs
+        // at the transition's end — re-enabling the navigation stack's
+        // interactive pop gesture — can be lost in the disturbance, leaving
+        // swipe-back dead on the page underneath until the app relaunches.
+        requestID = UUID()
+        let identity = requestID
+        let landscape: Bool? = UIDevice.current.userInterfaceIdiom == .phone ? false : presentationID.returnLandscape
+        guard let scene = UIApplication.shared.appWindowScene else { return }
+        var controller = scene.keyWindow?.rootViewController
+        var transition: UIViewControllerTransitionCoordinator?
+        while let current = controller {
+            if let coordinator = current.transitionCoordinator { transition = coordinator }
+            controller = current.presentedViewController
+        }
+        if let transition, transition.animate(alongsideTransition: nil, completion: { _ in
+            Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity) }
+        }) { return }
+        // No coordinator to follow: the main-actor task runs on a later turn,
+        // after the synchronous dismissal bookkeeping has unwound.
+        Task { @MainActor in settleRelease(landscape: landscape, scene: scene, identity: identity) }
+    }
+
+    private static func settleRelease(landscape: Bool?, scene: UIWindowScene, identity: UUID) {
+        submit(landscape: landscape, scene: scene, identity: identity, locksDirection: false, completedTransitions: [])
+        restoreInteractivePopGesture(in: scene)
+    }
+
+    /// UIKit disables the stack's interactive pop gesture for the duration of
+    /// a transition and re-enables it at completion; when a dismissal was
+    /// disturbed, that re-enable is what went missing, so put the topmost
+    /// stack's gesture back explicitly. Best effort: no navigation controller
+    /// in the hierarchy means there is nothing to restore.
+    private static func restoreInteractivePopGesture(in scene: UIWindowScene) {
+        guard let root = scene.keyWindow?.rootViewController else { return }
+        var top = root
+        while let presented = top.presentedViewController { top = presented }
+        func deepestNavigationController(from controller: UIViewController) -> UINavigationController? {
+            var found = controller as? UINavigationController
+            for child in controller.children {
+                if let nested = deepestNavigationController(from: child) { found = nested }
+            }
+            return found
+        }
+        deepestNavigationController(from: top)?.interactivePopGestureRecognizer?.isEnabled = true
     }
 }
 #else

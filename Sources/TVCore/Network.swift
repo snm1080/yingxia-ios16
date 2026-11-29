@@ -30,7 +30,15 @@ public struct HTTPClient: Sendable {
     }
     public func channels(_ source: LiveSource) async throws -> [Channel] {
         if let platform = source.platform { return try await LiveCatalog.channels(platform) }
-        let (data, finalURL) = try await get(source.url, headers: source.headers)
+        var url = source.url
+        #if os(iOS) || os(tvOS)
+        // A bundle-hosted playlist's written address names the port the bundle
+        // listened on when the entry was saved; relocate it before fetching,
+        // the same courtesy playback extends to episode addresses (#485).
+        if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
+           let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
+        #endif
+        let (data, finalURL) = try await get(url, headers: source.headers)
         guard let text = String(data: data, encoding: .utf8) else { throw TVError.unsupported(L10n.text("Live playlists must use UTF-8 encoding.")) }
         return try Playlist.parse(text, origin: finalURL, headers: source.headers)
     }

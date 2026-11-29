@@ -88,11 +88,13 @@ actor DiscoverPainter {
         bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         struct Bin { var weight = 0.0; var r = 0.0; var g = 0.0; var b = 0.0 }
         var bins: [Int: Bin] = [:]
+        var alpha = 0.0
         // CGContext's first row is the image's bottom. Prefer the lower half; ignore printed
         // white credits and near-black letterboxing when choosing a surrounding surface.
         for y in 0..<22 {
             for x in 0..<width {
                 let i = (y * width + x) * 4
+                alpha += Double(pixels[i + 3]) / 255
                 let r = Double(pixels[i]) / 255, g = Double(pixels[i + 1]) / 255, b = Double(pixels[i + 2]) / 255
                 let high = max(r, g, b), low = min(r, g, b)
                 guard high > 0.055, low < 0.88 else { continue }
@@ -105,7 +107,14 @@ actor DiscoverPainter {
             }
         }
         guard let dominant = bins.values.max(by: { $0.weight < $1.weight }), dominant.weight > 0 else { return (0.08, 0.08, 0.08) }
-        return (dominant.r / dominant.weight, dominant.g / dominant.weight, dominant.b / dominant.weight)
+        // The header renders the artwork over a black base, so scale the
+        // dominant colour by the sampled coverage: a mostly transparent image
+        // (a station logo standing in for a poster) must sample as the dark
+        // surface it actually shows as, not as its few bright marks alone —
+        // those alone can read as a light surface and put a black back chevron
+        // on a black header. Opaque artwork has coverage 1 and is unchanged.
+        let coverage = alpha / Double(22 * width)
+        return (dominant.r / dominant.weight * coverage, dominant.g / dominant.weight * coverage, dominant.b / dominant.weight * coverage)
     }
 }
 
