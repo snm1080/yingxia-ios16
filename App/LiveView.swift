@@ -132,6 +132,7 @@ struct ChannelListView: View {
     @State private var channels: [Channel] = []
     @State private var query = ""
     @State private var group: String?
+    @State private var guideChannel: Channel?
     @State private var loading = false
     @State private var loaded = false
     @State private var error: String?
@@ -180,7 +181,12 @@ struct ChannelListView: View {
                             if !filtered.isEmpty {
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.cardMin), spacing: 12)], spacing: 12) {
                                     WithPerceptionTracking {
-                                        ForEach(filtered) { perceptionArgument0 in WithPerceptionTracking { ChannelCard(channel: perceptionArgument0) } }
+                                        ForEach(filtered) { channel in
+                                            WithPerceptionTracking {
+                                                ChannelCard(channel: channel,
+                                                            onGuide: source.supportsGuide(for: channel) ? { guideChannel = channel } : nil)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -192,6 +198,9 @@ struct ChannelListView: View {
             .catalogSearchable(text: $query, prompt: L10n.text("Search channels")).screenTitle(source.name)
             .toolbar { WithPerceptionTracking {  Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.disabled(loading).accessibilityLabel(L10n.text("Refresh"))   }}
             .task(id: source.id) { if !loaded { await load() } }
+            .sheet(item: $guideChannel) { channel in
+                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) }
+            }
             #endif
         }
     }
@@ -241,6 +250,7 @@ private struct TVChannelGuide: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedChannel: String?
     @State private var showingSearch = false
+    @State private var guideChannel: Channel?
     private var groups: [String] { Array(Set(channels.map(\.group))).sorted() }
     private var filtered: [Channel] {
         channels.filter { (group == nil || $0.group == group) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
@@ -335,6 +345,9 @@ private struct TVChannelGuide: View {
             .padding(.horizontal, Layout.gutter).padding(.top, 24).padding(.bottom, 24)
             .screenBackdrop()
             .toolbar(.hidden, for: .navigationBar)
+            .fullScreenCover(item: $guideChannel) { channel in
+                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) }
+            }
             .fullScreenCover(isPresented: $showingSearch) {
                 WithPerceptionTracking {
                     NavigationStack {
@@ -393,6 +406,11 @@ private struct TVChannelGuide: View {
         .buttonStyle(TVGuideRowStyle())
         .contextMenu {
             WithPerceptionTracking {
+                if source.supportsGuide(for: channel) {
+                    Button { guideChannel = channel } label: {
+                        Label(L10n.text("Programme Guide"), systemImage: "calendar")
+                    }
+                }
                 Button { store.toggleFavorite(channel) } label: {
                     Label(store.isFavorite(channel) ? L10n.text("Remove %@ from favorites", channel.name) : L10n.text("Add %@ to favorites", channel.name),
                           systemImage: store.isFavorite(channel) ? "heart.slash" : "heart")
@@ -706,6 +724,8 @@ struct ChannelCard: View {
     @Environment(Store.self) private var store
     @Environment(\.stripDrag) private var drag
     let channel: Channel
+    /// Set when the channel's source offers a programme guide for this channel.
+    var onGuide: (() -> Void)? = nil
     var body: some View {
         WithPerceptionTracking {
             let favorite = store.isFavorite(channel)
@@ -720,6 +740,15 @@ struct ChannelCard: View {
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
                 }.rowCardButton()
+                if let onGuide {
+                    Button { if drag?.active != true { onGuide() } } label: {
+                        Image(systemName: "calendar")
+                            .font(.title3).foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("Programme Guide"))
+                }
                 Button { if drag?.active != true { store.toggleFavorite(channel) } } label: {
                     Image(systemName: favorite ? "heart.fill" : "heart")
                         .font(.title3).foregroundStyle(favorite ? Brand.rose : .secondary)

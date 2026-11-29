@@ -1643,3 +1643,10 @@
 "Korean" = "韓国語";
 "Spanish" = "スペイン語";
 "No Vocals" = "ボーカルなし";
+"Programme Guide" = "番組ガイド";
+"Yesterday" = "昨日";
+"Tomorrow" = "明日";
+"Replay" = "見逃し再生";
+"Live Now" = "放送中";
+"No Programme Information" = "番組情報がありません";
+"Unable to Load Programme Guide" = "番組ガイドを読み込めません";

@@ -1643,3 +1643,10 @@
 "Korean" = "韩语";
 "Spanish" = "西班牙语";
 "No Vocals" = "纯音乐";
+"Programme Guide" = "节目单";
+"Yesterday" = "昨天";
+"Tomorrow" = "明天";
+"Replay" = "回看";
+"Live Now" = "直播中";
+"No Programme Information" = "暂无节目信息";
+"Unable to Load Programme Guide" = "节目单加载失败";

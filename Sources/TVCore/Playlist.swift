@@ -3,7 +3,7 @@ import Foundation
 public enum Playlist {
     public static func parse(_ text: String, origin: URL, headers: [String: String] = [:]) throws -> [Channel] {
         var result: [Channel] = [], seen = Set<String>()
-        var name: String?, logo: URL?, group = "", entryHeaders = headers
+        var name: String?, logo: URL?, tvgId: String?, group = "", entryHeaders = headers
         let lines = text.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines)
         let m3u = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#EXTINF:") }
         for raw in lines {
@@ -19,6 +19,7 @@ public enum Playlist {
                 name = separator.map { String(line[line.index(after: $0)...]) } ?? L10n.text("Unnamed channel")
                 group = attribute("group-title", in: line) ?? ""
                 logo = attribute("tvg-logo", in: line).flatMap { try? WebAddress.resolve($0, relativeTo: origin) }
+                tvgId = attribute("tvg-id", in: line).flatMap { $0.isEmpty ? nil : $0 }
                 entryHeaders = headers
             } else if line.hasPrefix("#EXTGRP:") {
                 group = String(line.dropFirst(8))
@@ -44,10 +45,10 @@ public enum Playlist {
                         if kv.count == 2 { entryHeaders[kv[0]] = kv[1].removingPercentEncoding ?? kv[1] }
                     }
                 }
-                let channel = Channel(name: name ?? url.lastPathComponent, group: group, url: url, logo: logo, headers: entryHeaders,
+                let channel = Channel(name: name ?? url.lastPathComponent, group: group, url: url, logo: logo, tvgId: tvgId, headers: entryHeaders,
                                       playback: PlaybackDescriptor(format: url.pathExtension, isLive: true))
                 if seen.insert(channel.id).inserted { result.append(channel) }
-                name = nil; logo = nil; entryHeaders = headers
+                name = nil; logo = nil; tvgId = nil; entryHeaders = headers
             }
         }
         guard !result.isEmpty else { throw TVError.emptyPlaylist }

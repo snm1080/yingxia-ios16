@@ -241,13 +241,36 @@ public struct Site: Identifiable, Codable, Hashable, Sendable {
     public func hash(into hasher: inout Hasher) { hasher.combine(key) }
 }
 
+/// A live source's catchup declaration, in the FongMi shape: how many days back
+/// programmes stay replayable, and the address template that makes one replayable.
+public struct LiveCatchup: Codable, Hashable, Sendable {
+    public let type: String?
+    public let days: Int?
+    public let source: String?
+    public init(type: String? = nil, days: Int? = nil, source: String? = nil) {
+        self.type = type; self.days = days; self.source = source
+    }
+    /// The declaration as it appears in a subscription's `lives` entry; `days` may be a string.
+    init?(json: JSONValue?) {
+        guard let object = json?.object else { return nil }
+        self.init(type: object["type"]?.string, days: object["days"]?.int, source: object["source"]?.string)
+    }
+}
+
 public struct LiveSource: Identifiable, Codable, Hashable, Sendable {
     public let name: String
     public let url: URL
     public let headers: [String: String]
+    /// Programme-guide address template carrying `{id}` and `{date}` placeholders, when offered.
+    public let epg: String?
+    public let catchup: LiveCatchup?
     public var id: String { name + "|" + url.absoluteString }
-    public init(name: String, url: URL, headers: [String: String] = [:]) {
-        self.name = name; self.url = url; self.headers = headers
+    public init(name: String, url: URL, headers: [String: String] = [:], epg: String? = nil, catchup: LiveCatchup? = nil) {
+        self.name = name; self.url = url; self.headers = headers; self.epg = epg; self.catchup = catchup
+    }
+    /// A guide can only be shown when the source offers one and the channel carries a tvg-id.
+    public func supportsGuide(for channel: Channel) -> Bool {
+        epg != nil && !(channel.tvgId ?? "").isEmpty
     }
 }
 
@@ -286,7 +309,8 @@ public struct Subscription: Codable, Sendable {
                   let url = (try? WebAddress.resolve(address, relativeTo: origin)) ?? LiveCatalog.platformAddress(address) else { return nil }
             var headers = v["header"]?.object?.compactMapValues(\.string) ?? [:]
             if let ua = v["ua"]?.string { headers["User-Agent"] = ua }
-            return LiveSource(name: Site.localizedName(v) ?? v["name"]?.string ?? L10n.text("Live TV"), url: url, headers: headers)
+            return LiveSource(name: Site.localizedName(v) ?? v["name"]?.string ?? L10n.text("Live TV"), url: url, headers: headers,
+                              epg: v["epg"]?.string, catchup: LiveCatchup(json: v["catchup"]))
         }
         guard !sites.isEmpty || !lives.isEmpty else { throw TVError.invalidConfiguration }
         return Subscription(origin: origin, importedAt: Date(), sites: sites, lives: lives, raw: raw)
@@ -334,6 +358,8 @@ public struct Channel: Identifiable, Codable, Hashable, Sendable {
     public let group: String
     public let url: URL
     public let logo: URL?
+    /// The playlist's tvg-id, when it carries one: the key a programme guide is looked up by.
+    public let tvgId: String?
     public let headers: [String: String]
     /// Present for catalog videos; live channels never share episode-skip preferences.
     public let skipScope: String?
@@ -347,14 +373,14 @@ public struct Channel: Identifiable, Codable, Hashable, Sendable {
     public var playback: PlaybackDescriptor? = nil
     public var displayGroup: String { group.isEmpty ? L10n.text("Ungrouped") : group }
     public var id: String { group + "|" + name + "|" + url.absoluteString }
-    public init(name: String, group: String = "", url: URL, logo: URL? = nil, headers: [String: String] = [:], skipScope: String? = nil,
+    public init(name: String, group: String = "", url: URL, logo: URL? = nil, tvgId: String? = nil, headers: [String: String] = [:], skipScope: String? = nil,
                 historyContext: PlaybackHistoryContext? = nil, resumePosition: Double? = nil, subtitles: [ExternalSubtitle] = [], playback: PlaybackDescriptor? = nil) {
-        self.name = name; self.group = group; self.url = url; self.logo = logo; self.headers = headers; self.skipScope = skipScope
+        self.name = name; self.group = group; self.url = url; self.logo = logo; self.tvgId = tvgId; self.headers = headers; self.skipScope = skipScope
         self.historyContext = historyContext; self.resumePosition = resumePosition; self.subtitles = subtitles; self.playback = playback
     }
     /// Preserve source transport metadata when the catalog adds artwork, history or a fresh URL.
     public func withPlayback(_ descriptor: PlaybackDescriptor?) -> Channel {
         var channel = self; channel.playback = descriptor; return channel
     }
-    private enum CodingKeys: String, CodingKey { case name, group, url, logo, headers, skipScope, historyContext, resumePosition }
+    private enum CodingKeys: String, CodingKey { case name, group, url, logo, tvgId, headers, skipScope, historyContext, resumePosition }
 }
