@@ -68,6 +68,15 @@ public actor LocalSourceLibrary {
     }
     private let directory: URL
     public init(directory: URL) { self.directory = directory }
+    /// The shared library's records, read synchronously for callers that
+    /// cannot await the actor (the store rebuilds its registries in a
+    /// synchronous pass). Same file `records()` reads; a missing or unreadable
+    /// library simply yields no records.
+    public static func recordsSnapshot() -> [LocalSourceRecord] {
+        let file = storageRoot.appendingPathComponent("library.json")
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        return (try? JSONDecoder().decode([LocalSourceRecord].self, from: data)) ?? []
+    }
     public func records() throws -> [LocalSourceRecord] {
         let file = directory.appendingPathComponent("library.json")
         guard FileManager.default.fileExists(atPath: file.path) else { return [] }

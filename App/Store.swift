@@ -1043,7 +1043,19 @@ import TVCore
         // The live-entry wake-up resolves bundle identities against the raw
         // documents, not the merged view above: a bundle filed under Live
         // merges as playlists only, but its worker is still the one to wake.
-        EmbeddedNodeHost.configureBundleOrigins(subscriptions.filter(\.enabled).compactMap { documents[$0.address] })
+        // A local-library document's bundle answers to its record's asset
+        // address, never to the outside address the record was imported
+        // from, so each record's original inputs travel with the documents
+        // and are registered as alias keys for the same bundle.
+        let rawDocuments = subscriptions.filter(\.enabled).compactMap { documents[$0.address] }
+        var localRecordInputs: [URL: [URL]] = [:]
+        let localRecords = LocalSourceLibrary.recordsSnapshot()
+        for document in rawDocuments where document.origin.host()?.lowercased() == "sources.yingxia.invalid" {
+            if let record = localRecords.first(where: { $0.address == document.origin }) {
+                localRecordInputs[document.origin] = record.input
+            }
+        }
+        EmbeddedNodeHost.configureBundleOrigins(rawDocuments, localRecordInputs: localRecordInputs)
         #endif
         subscription = Subscription.merge(enabledDocuments)?.withCloudSources(extrasUnlocked ? cloudDocument : nil)
         let owners = Dictionary(subscriptions.compactMap { entry -> (URL, String)? in

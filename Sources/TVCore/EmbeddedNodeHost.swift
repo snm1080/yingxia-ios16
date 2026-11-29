@@ -18,34 +18,65 @@ public actor EmbeddedNodeHost {
     private var control: Task<Control, Error>?
     private var relistening: Task<Control, Error>?
 
-    /// The added subscriptions' bundle → origin registry, in the shape of
+    /// The added subscriptions' bundle registry, in the shape of
     /// `CatPawDanmaku.configure`: the app rebuilds it whenever its document set
     /// changes, and `bundleBase` resolves a live entry's bundle identity
-    /// through it. Keyed by the bundle's script address (the checksum address
-    /// normalized), valued by the origin that subscription's own traffic keys
-    /// its worker on — the address it was fetched from, checksum suffix and
-    /// all — because the pool key derives from that origin verbatim, and an
-    /// identity that differs from it in any character names a different,
-    /// blank-profile worker.
+    /// through it. Keyed by a bundle's script address (the checksum address
+    /// normalized), valued by the (bundle, origin) pair that subscription's
+    /// own traffic names its worker with — both halves verbatim, because the
+    /// pool key derives from the pair, and an identity that differs in any
+    /// character names a different, blank-profile worker.
+    ///
+    /// A bundle imported into the local source library lives under a second
+    /// naming system on top of this: its document and traffic run under a
+    /// `sources.yingxia.invalid` asset address, while a live entry still
+    /// names the outside address the record was imported from. The store
+    /// therefore also hands over each local record's original input
+    /// addresses (`localRecordInputs`, keyed by the document's origin), and
+    /// every `.js` / `.js.md5` among them is registered as an alias key for
+    /// the same pair.
+    private struct BundleOrigin {
+        var bundleURL: URL
+        var origin: URL
+    }
     private static let bundleOriginLock = NSLock()
-    nonisolated(unsafe) private static var bundleOrigins: [String: URL] = [:]
+    nonisolated(unsafe) private static var bundleOrigins: [String: BundleOrigin] = [:]
 
-    /// Records which origin each added subscription's CatPawOpen bundle runs
-    /// under. A bundle claimed by two subscriptions (mirrors of one source)
-    /// keeps the first one's origin, the order the merged library shows.
-    public static func configureBundleOrigins(_ subscriptions: [Subscription]) {
-        var map: [String: URL] = [:]
+    /// Records which (bundle, origin) pair each added subscription's
+    /// CatPawOpen bundle runs under. A bundle claimed by two subscriptions
+    /// (mirrors of one source) keeps the first one's pair, the order the
+    /// merged library shows; an alias key never displaces a registration
+    /// already present either. The whole table is logged on every rebuild,
+    /// so a diagnostics export shows exactly which names a bundle answers
+    /// to.
+    public static func configureBundleOrigins(_ subscriptions: [Subscription], localRecordInputs: [URL: [URL]] = [:]) {
+        var map: [String: BundleOrigin] = [:]
         for document in subscriptions {
+            var pair: BundleOrigin?
             for site in document.sites where site.raw["catPawOpen"] != nil {
                 guard let bundle = try? site.scriptURL(origin: document.origin) else { continue }
+                let resolved = pair ?? BundleOrigin(bundleURL: bundle, origin: document.origin)
+                pair = resolved
                 let key = bundleScriptURL(bundle).absoluteString
-                if map[key] == nil { map[key] = document.origin }
+                if map[key] == nil { map[key] = resolved }
+            }
+            guard let pair else { continue }
+            for input in localRecordInputs[document.origin] ?? [] {
+                let path = input.path.lowercased()
+                guard path.hasSuffix(".js") || path.hasSuffix(".js.md5") else { continue }
+                let alias = bundleScriptURL(input).absoluteString
+                if map[alias] == nil { map[alias] = pair }
             }
         }
         bundleOriginLock.withLock { bundleOrigins = map }
+        let listing = map.keys.sorted().map { key in
+            let pair = map[key]!
+            return "\(key) => \(pair.bundleURL.absoluteString) @ \(pair.origin.absoluteString)"
+        }.joined(separator: " | ")
+        Diagnostics.shared.record(.info, "live", "bundle origins registered: \(listing.isEmpty ? "(none)" : listing)")
     }
 
-    private static func subscriptionOrigin(for bundle: URL) -> URL? {
+    private static func registeredBundle(for bundle: URL) -> BundleOrigin? {
         bundleOriginLock.withLock { bundleOrigins[bundle.absoluteString] }
     }
 
@@ -177,28 +208,38 @@ public actor EmbeddedNodeHost {
     /// the port written into a live entry dies with the old worker while the bundle
     /// itself is one wake-up away; a live fetch that names its bundle asks here and
     /// retries at the answer. The wake-up must name the worker the bundle's own
-    /// traffic uses, and the pool key derives from the origin verbatim: a live
-    /// entry's identity is the bundle's bare script address, while the
-    /// subscription was fetched from — and its traffic still keys on — the
-    /// address it was added with, checksum suffix and all. Asking under the
-    /// entry's identity therefore wakes a different, blank-profile copy of the
-    /// bundle (no panel-added spiders, no `/live` routes), so the identity is
-    /// first resolved through the added subscriptions (`configureBundleOrigins`)
-    /// and the wake-up goes out under the matched subscription's own origin;
-    /// only an identity no added subscription claims falls back to naming
-    /// itself as its origin, as before. Nil when Node can't say; the caller
-    /// keeps its written address.
+    /// traffic uses, and the pool key derives from the (bundle, origin) pair
+    /// verbatim: a live entry's identity is the bundle's bare script address,
+    /// while the subscription was fetched from — and its traffic still keys
+    /// on — the address it was added with, checksum suffix and all; a bundle
+    /// held in the local source library is wider still, its traffic running
+    /// under a `sources.yingxia.invalid` asset address the entry never
+    /// names. Asking under the entry's identity therefore wakes a different,
+    /// blank-profile copy of the bundle (no panel-added spiders, no `/live`
+    /// routes), so the identity is first resolved through the added
+    /// subscriptions (`configureBundleOrigins`, alias keys included) and the
+    /// wake-up goes out under the registered pair itself; only an identity
+    /// no added subscription claims falls back to naming itself as its
+    /// origin, as before. Nil when Node can't say; the caller keeps its
+    /// written address.
     public func bundleBase(addedAddress: URL, http: HTTPClient) async -> URL? {
         guard Self.available else { return nil }
         // The added address may name the checksum file; the bundle is the script it checks.
-        let bundleURL = Self.bundleScriptURL(addedAddress)
+        let identity = Self.bundleScriptURL(addedAddress)
+        let bundleURL: URL
         let origin: URL
-        if let registered = Self.subscriptionOrigin(for: bundleURL) {
-            origin = registered
-            Diagnostics.shared.record(.info, "live", "bundle base for \(bundleURL.absoluteString) resolved via subscription origin \(registered.absoluteString)")
+        if let registered = Self.registeredBundle(for: identity) {
+            // Both halves of the registered pair, not the entry's bundle
+            // address with the subscription's origin borrowed: the pool key
+            // derives from the pair, so either half taken from the entry
+            // still keys a different, blank-profile worker.
+            bundleURL = registered.bundleURL
+            origin = registered.origin
+            Diagnostics.shared.record(.info, "live", "bundle base for \(identity.absoluteString) resolved via registered bundle \(registered.bundleURL.absoluteString) @ \(registered.origin.absoluteString)")
         } else {
+            bundleURL = identity
             origin = addedAddress
-            Diagnostics.shared.record(.info, "live", "bundle base for \(bundleURL.absoluteString) matched no subscription; using the identity verbatim as origin")
+            Diagnostics.shared.record(.info, "live", "bundle base for \(identity.absoluteString) matched no subscription; using the identity verbatim as origin")
         }
         guard let body = try? await callBody(bundleURL: bundleURL, origin: origin, params: ["catBase": "1"], operationID: nil, http: http),
               let control = try? await start() else { return nil }
