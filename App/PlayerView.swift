@@ -876,6 +876,9 @@ private struct PlayerPresentationBackground: UIViewControllerRepresentable {
     private static func settleRelease(landscape: Bool?, scene: UIWindowScene, identity: UUID) {
         submit(landscape: landscape, scene: scene, identity: identity, locksDirection: false, completedTransitions: [])
         restoreInteractivePopGesture(in: scene)
+        // A dismissal is also where a rotation wedge forms; (re)arm every
+        // stack's fallback edge pan against it while the hierarchy is settled.
+        PopGestureFallback.install(in: scene)
     }
 
     /// UIKit disables the stack's interactive pop gesture for the duration of

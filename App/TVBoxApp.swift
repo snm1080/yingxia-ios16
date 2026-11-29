@@ -87,7 +87,12 @@ import TVCore
                         .appOnChange(of: scenePhase, initial: true) { _, phase in ErrorReports.shared.onScreen(phase == .active) }
                         .appOnChange(of: scenePhase) { _, phase in
                             if phase == .background { store.subscriptionUpdateForegroundChanged(false) }
-                            if phase == .active { store.subscriptionUpdateForegroundChanged(true) }
+                            if phase == .active {
+                                store.subscriptionUpdateForegroundChanged(true)
+                                #if os(iOS)
+                                PopGestureFallback.installInActiveScene()
+                                #endif
+                            }
                             if phase == .background {
                                 #if os(iOS)
                                 PlaybackHistoryLifecycle.enterBackground(history: store.playbackHistory)
