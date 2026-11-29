@@ -354,6 +354,14 @@ async function call(instance, params, signal, searchOperation) {
         await send('/config');
         return { result: JSON.stringify({ url: `http://127.0.0.1:${instance.port}/website` }) };
     }
+    if (params.catBase) {
+        // A live entry names its bundle so a fetch whose written port died with an
+        // evicted worker can ask where the bundle listens now. Acquiring this call
+        // already restarted the worker; wake/rebind like catWebsite, then report
+        // only the base — the caller keeps its own path and query.
+        await send('/config');
+        return { result: JSON.stringify({ url: `http://127.0.0.1:${instance.port}` }) };
+    }
     if (params.catDanmakuRoute) {
         const route = params.catDanmakuRoute;
         if (!/^\/(?:website\/danmu\/(?:setting|search|comment)|danmusearch\/api\/(?:search|episodes)|danmuput)$/.test(route)) throw new Error('Invalid danmaku catalog route');

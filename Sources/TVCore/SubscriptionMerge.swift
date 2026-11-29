@@ -95,7 +95,7 @@ extension Subscription {
         guard !name.isEmpty, lives.count == 1, let live = lives.first,
               live.url == origin, live.name == L10n.text("Live TV") else { return self }
         return Subscription(origin: origin, importedAt: importedAt, sites: sites,
-                            lives: [LiveSource(name: name, url: live.url, headers: live.headers, epg: live.epg, catchup: live.catchup)], raw: raw)
+                            lives: [LiveSource(name: name, url: live.url, headers: live.headers, epg: live.epg, catchup: live.catchup, bundle: live.bundle)], raw: raw)
     }
 
     /// The same document reduced to its live playlists: no sites, no spider, no parses.

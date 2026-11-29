@@ -264,9 +264,14 @@ public struct LiveSource: Identifiable, Codable, Hashable, Sendable {
     /// Programme-guide address template carrying `{id}` and `{date}` placeholders, when offered.
     public let epg: String?
     public let catchup: LiveCatchup?
+    /// The CatPawOpen bundle this playlist is served by, named by the address that bundle's
+    /// subscription was added with. The bundle listens on a port the host assigns per worker,
+    /// and an evicted worker restarts on a new one, so the port written into `url`/`epg` goes
+    /// stale; naming the bundle lets a failed fetch wake it and ask where it listens now.
+    public let bundle: String?
     public var id: String { name + "|" + url.absoluteString }
-    public init(name: String, url: URL, headers: [String: String] = [:], epg: String? = nil, catchup: LiveCatchup? = nil) {
-        self.name = name; self.url = url; self.headers = headers; self.epg = epg; self.catchup = catchup
+    public init(name: String, url: URL, headers: [String: String] = [:], epg: String? = nil, catchup: LiveCatchup? = nil, bundle: String? = nil) {
+        self.name = name; self.url = url; self.headers = headers; self.epg = epg; self.catchup = catchup; self.bundle = bundle
     }
     /// A guide can only be shown when the source offers one and the channel carries a tvg-id.
     public func supportsGuide(for channel: Channel) -> Bool {
@@ -310,7 +315,7 @@ public struct Subscription: Codable, Sendable {
             var headers = v["header"]?.object?.compactMapValues(\.string) ?? [:]
             if let ua = v["ua"]?.string { headers["User-Agent"] = ua }
             return LiveSource(name: Site.localizedName(v) ?? v["name"]?.string ?? L10n.text("Live TV"), url: url, headers: headers,
-                              epg: v["epg"]?.string, catchup: LiveCatchup(json: v["catchup"]))
+                              epg: v["epg"]?.string, catchup: LiveCatchup(json: v["catchup"]), bundle: v["bundle"]?.string)
         }
         guard !sites.isEmpty || !lives.isEmpty else { throw TVError.invalidConfiguration }
         return Subscription(origin: origin, importedAt: Date(), sites: sites, lives: lives, raw: raw)

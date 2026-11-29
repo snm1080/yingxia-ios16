@@ -188,6 +188,9 @@ struct RootView: View {
             .appOnChange(of: store.playing) { _, channel in
                 if channel != nil { store.music.stop() }
                 #if os(iOS)
+                // A PiP claim left behind by a swallowed dismissal would route
+                // this request to the session alone, with no cover ever shown.
+                if channel != nil { PictureInPicture.shared.recoverStalePresentation() }
                 if let channel, PlaybackSession.sharedLocal.pictureInPictureActive {
                     startCatalogPlayback(PlaybackSession.sharedLocal, channel: channel, store: store)
                 } else if channel == nil {

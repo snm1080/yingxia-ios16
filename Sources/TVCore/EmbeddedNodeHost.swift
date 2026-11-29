@@ -69,15 +69,6 @@ public actor EmbeddedNodeHost {
         guard Self.available else {
             throw TVError.unsupported(L10n.text("This device can't run CatPawOpen sources."))
         }
-        let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
-        try Task.checkCancellation()
-        // Each address keeps its own settings. The host reuses a small pool of idle bundles;
-        // evicted workers restart with the same persisted profile on the next request.
-        let key = LocalSourceLibrary.profileIdentity(at: bundleURL) ?? PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
-        let root = Self.storageRoot
-        let bundle = try LocalSourceLibrary.localFile(at: bundleURL) ?? root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(data) + ".js")
-        try FileManager.default.createDirectory(at: bundle.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
         var params = params
         if let path = site.raw["catPawOpen"]?.string { params["catPawOpen"] = path }
         // Search, play and detail resolves run under a source operation, so
@@ -85,15 +76,7 @@ public actor EmbeddedNodeHost {
         // bundle's handler is told to stop instead of running to completion
         // for an episode the viewer has already left.
         let operationID = params["wd"] != nil || params["play"] != nil || params["ids"] != nil ? UUID().uuidString : nil
-        var input: [String: JSONValue] = [
-            "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
-            "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
-            // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
-            "cloudAccounts": .string(CloudDriveAccounts.fileURL.path),
-            "proxy": Self.systemProxy(), "params": .object(params.mapValues(JSONValue.string)),
-        ]
-        if let operationID { input["operationId"] = .string(operationID) }
-        let body = try JSONEncoder().encode(input)
+        let body = try await callBody(bundleURL: bundleURL, origin: origin, params: params, operationID: operationID, http: http)
         let kind = EmbeddedJarHost.kind(params)
         let started = ContinuousClock.now
         Diagnostics.shared.record(.info, "jar.request", "source=\(site.key) node \(kind) begin")
@@ -126,6 +109,58 @@ public actor EmbeddedNodeHost {
         }
         Diagnostics.shared.record(.info, "jar.request", "source=\(site.key) node \(kind) complete duration=\(started.duration(to: .now)) bytes=\(text.utf8.count)")
         return try JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
+    }
+
+    /// The `/call` body for one bundle: downloads it, derives the profile identity the
+    /// pool keys its workers on, and stages the local copy. Site requests and a bare
+    /// wake-up (`bundleBase`) share it, so both always name the same worker.
+    private func callBody(bundleURL: URL, origin: URL, params: [String: String], operationID: String?, http: HTTPClient) async throws -> Data {
+        let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
+        try Task.checkCancellation()
+        // Each address keeps its own settings. The host reuses a small pool of idle bundles;
+        // evicted workers restart with the same persisted profile on the next request.
+        let key = LocalSourceLibrary.profileIdentity(at: bundleURL) ?? PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
+        let root = Self.storageRoot
+        let bundle = try LocalSourceLibrary.localFile(at: bundleURL) ?? root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(data) + ".js")
+        try FileManager.default.createDirectory(at: bundle.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
+        var input: [String: JSONValue] = [
+            "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
+            "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
+            // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
+            "cloudAccounts": .string(CloudDriveAccounts.fileURL.path),
+            "proxy": Self.systemProxy(), "params": .object(params.mapValues(JSONValue.string)),
+        ]
+        if let operationID { input["operationId"] = .string(operationID) }
+        return try JSONEncoder().encode(input)
+    }
+
+    /// The base a bundle listens on now (`http://127.0.0.1:<port>`), waking it first.
+    /// The pool evicts idle workers and a restarted bundle listens on a new port, so
+    /// the port written into a live entry dies with the old worker while the bundle
+    /// itself is one wake-up away; a live fetch that names its bundle asks here and
+    /// retries at the answer. The bundle is named by the address its subscription
+    /// was added with — the same derivation `request` keys profiles on finds the
+    /// same worker. Nil when Node can't say; the caller keeps its written address.
+    public func bundleBase(addedAddress: URL, http: HTTPClient) async -> URL? {
+        guard Self.available else { return nil }
+        // The added address may name the checksum file; the bundle is the script it checks.
+        let bundleURL = addedAddress.path.lowercased().hasSuffix(".js.md5") ? addedAddress.deletingPathExtension() : addedAddress
+        guard let body = try? await callBody(bundleURL: bundleURL, origin: addedAddress, params: ["catBase": "1"], operationID: nil, http: http),
+              let control = try? await start() else { return nil }
+        let answer: Data
+        do { answer = try await send(body, to: control) }
+        catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+            guard let fresh = try? await relisten(after: control), let data = try? await send(body, to: fresh) else { return nil }
+            answer = data
+        } catch { return nil }
+        guard let envelope = try? JSONDecoder().decode([String: JSONValue].self, from: answer),
+              let text = envelope["result"]?.string, !text.isEmpty,
+              let fields = try? JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8)),
+              let address = fields["url"]?.string, let base = URL(string: address),
+              base.scheme == "http", ["127.0.0.1", "localhost"].contains(base.host() ?? ""), base.port != nil else { return nil }
+        Diagnostics.shared.record(.info, "node.start", "live entry woke its bundle at port \(base.port ?? 0)")
+        return base
     }
 
     /// A bundle's media proxy address at the port the bundle listens on now. iOS takes back a suspended app's listening

@@ -145,7 +145,7 @@ public actor LiveGuideStore {
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif
-        let (data, _) = try await http.get(url, headers: source.headers)
+        let (data, _) = try await http.liveData(url, source: source)
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs
         return programs

@@ -128,11 +128,15 @@ struct LiveSourceCard: View {
 
 struct ChannelListView: View {
     let source: LiveSource
+    @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var channels: [Channel] = []
     @State private var query = ""
     @State private var group: String?
     @State private var guideChannel: Channel?
+    /// A channel picked in the guide, started once the guide sheet has finished
+    /// dismissing (see the sheet's onDismiss below).
+    @State private var pendingGuidePlay: Channel?
     @State private var loading = false
     @State private var loaded = false
     @State private var error: String?
@@ -198,8 +202,10 @@ struct ChannelListView: View {
             .catalogSearchable(text: $query, prompt: L10n.text("Search channels")).screenTitle(source.name)
             .toolbar { WithPerceptionTracking {  Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.disabled(loading).accessibilityLabel(L10n.text("Refresh"))   }}
             .task(id: source.id) { if !loaded { await load() } }
-            .sheet(item: $guideChannel) { channel in
-                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) }
+            .sheet(item: $guideChannel, onDismiss: {
+                if let pendingGuidePlay { store.playing = pendingGuidePlay; self.pendingGuidePlay = nil }
+            }) { channel in
+                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) { pendingGuidePlay = $0 } }
             }
             #endif
         }
@@ -251,6 +257,9 @@ private struct TVChannelGuide: View {
     @FocusState private var focusedChannel: String?
     @State private var showingSearch = false
     @State private var guideChannel: Channel?
+    /// A channel picked in the guide, started once the guide cover has finished
+    /// dismissing (see the cover's onDismiss below).
+    @State private var pendingGuidePlay: Channel?
     private var groups: [String] { Array(Set(channels.map(\.group))).sorted() }
     private var filtered: [Channel] {
         channels.filter { (group == nil || $0.group == group) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
@@ -345,8 +354,10 @@ private struct TVChannelGuide: View {
             .padding(.horizontal, Layout.gutter).padding(.top, 24).padding(.bottom, 24)
             .screenBackdrop()
             .toolbar(.hidden, for: .navigationBar)
-            .fullScreenCover(item: $guideChannel) { channel in
-                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) }
+            .fullScreenCover(item: $guideChannel, onDismiss: {
+                if let pendingGuidePlay { store.playing = pendingGuidePlay; self.pendingGuidePlay = nil }
+            }) { channel in
+                WithPerceptionTracking { LiveGuideView(source: source, channel: channel) { pendingGuidePlay = $0 } }
             }
             .fullScreenCover(isPresented: $showingSearch) {
                 WithPerceptionTracking {

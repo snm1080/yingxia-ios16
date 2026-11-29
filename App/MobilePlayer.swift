@@ -2320,6 +2320,25 @@ private struct KSPlayerSurface: UIViewRepresentable {
         completion?(true)
     }
     func coverDismissed() { transition.coverDismissed() }
+    /// A new playback request found the transition claiming the player is hidden
+    /// or its session preserved for PiP, yet no PiP controller is running, none is
+    /// starting, and no restore is in flight: the claim is stale — the dismissal
+    /// it waited for was swallowed (a sheet dismissing over the cover, say), so
+    /// `coverDismissed` never arrived and every later request would only feed
+    /// the session invisibly, sound with no picture. Release the claim so the
+    /// cover can present. Real PiP is untouched: while its controller is active
+    /// this does nothing, and the request keeps feeding the floating session.
+    @discardableResult
+    func recoverStalePresentation() -> Bool {
+        guard transition.preservesSessionOnDismiss || transition.hidesPlayer
+                || PlaybackSession.sharedLocal.pictureInPictureActive else { return false }
+        guard controller?.isPictureInPictureActive != true, engine?.pictureInPictureActive != true,
+              !active, !starting, restoreCompletion == nil else { return false }
+        transition = PlaybackPiPTransition()
+        PlaybackSession.sharedLocal.pictureInPictureActive = false
+        Diagnostics.shared.record(.warning, "player", "released a stale PiP presentation claim for a new request")
+        return true
+    }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.controller === pictureInPictureController,

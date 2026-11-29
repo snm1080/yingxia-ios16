@@ -9,7 +9,12 @@ import TVCore
 struct LiveGuideView: View {
     let source: LiveSource
     let channel: Channel
-    @Environment(Store.self) private var store
+    /// Hands a chosen channel to the presenter, which starts it only once this
+    /// sheet's dismissal has completed (see the presentation sites in LiveView):
+    /// setting `store.playing` while the sheet is still up lets the dismissal
+    /// swallow the player cover's presentation, leaving the session playing
+    /// sound with no picture ever shown.
+    let onPlay: (Channel) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var dayOffset = 0
     @State private var programs: [LiveProgram] = []
@@ -119,17 +124,19 @@ struct LiveGuideView: View {
     }
 
     private func play(_ program: LiveProgram, phase: LiveProgram.Phase) {
+        let target: Channel
         switch phase {
         case .live:
-            store.playing = channel
+            target = channel
         case .past:
             guard let url = LiveGuide.catchupURL(source: source, channel: channel, program: program) else { return }
-            store.playing = Channel(name: "\(channel.name) · \(program.title)", group: channel.group, url: url, logo: channel.logo,
-                                    tvgId: channel.tvgId, headers: channel.headers,
-                                    playback: PlaybackDescriptor(format: url.pathExtension, isLive: false))
+            target = Channel(name: "\(channel.name) · \(program.title)", group: channel.group, url: url, logo: channel.logo,
+                             tvgId: channel.tvgId, headers: channel.headers,
+                             playback: PlaybackDescriptor(format: url.pathExtension, isLive: false))
         case .future:
             return
         }
+        onPlay(target)
         dismiss()
     }
 

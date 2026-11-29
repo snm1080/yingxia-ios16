@@ -38,8 +38,45 @@ public struct HTTPClient: Sendable {
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif
-        let (data, finalURL) = try await get(url, headers: source.headers)
+        let (data, finalURL) = try await liveData(url, source: source)
         guard let text = String(data: data, encoding: .utf8) else { throw TVError.unsupported(L10n.text("Live playlists must use UTF-8 encoding.")) }
         return try Playlist.parse(text, origin: finalURL, headers: source.headers)
+    }
+
+    /// A live fetch (playlist or guide) that can outlive its written address. Relocation
+    /// (in the callers) covers a bundle that moved within its own lifetime; when the
+    /// worker itself was evicted, its port is simply dead and only the bundle's identity
+    /// can bring it back. An entry that names its bundle gets one wake-up: on a refused
+    /// connection, ask the host for the base the bundle listens on now and retry once
+    /// with this address's path and query on that base. Every other failure — and any
+    /// failure of the wake-up itself — surfaces the original error, so an entry without
+    /// a usable bundle behaves exactly as before.
+    public func liveData(_ url: URL, source: LiveSource) async throws -> (Data, URL) {
+        #if os(iOS) || os(tvOS)
+        guard let identity = source.bundle, url.scheme == "http",
+              ["127.0.0.1", "localhost"].contains(url.host ?? "") else {
+            return try await get(url, headers: source.headers)
+        }
+        do { return try await get(url, headers: source.headers) }
+        catch let error as URLError where error.code == .cannotConnectToHost {
+            guard let added = URL(string: identity),
+                  let base = await EmbeddedNodeHost.shared.bundleBase(addedAddress: added, http: self),
+                  let rebased = url.rebased(on: base) else { throw error }
+            return try await get(rebased, headers: source.headers)
+        }
+        #else
+        return try await get(url, headers: source.headers)
+        #endif
+    }
+}
+
+extension URL {
+    /// This address carried onto another base's scheme, host and port; path and query stay.
+    func rebased(on base: URL) -> URL? {
+        guard var components = URLComponents(url: self, resolvingAgainstBaseURL: false) else { return nil }
+        components.scheme = base.scheme
+        components.host = base.host
+        components.port = base.port
+        return components.url
     }
 }
