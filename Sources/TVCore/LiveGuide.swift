@@ -46,10 +46,23 @@ public enum LiveGuideSettings {
 /// A source without its own template falls back to the viewer's global one
 /// (`LiveGuideSettings`); catchup is never global — it stays the source's own.
 public enum LiveGuide {
+    /// A template value as it may be used: trimmed of surrounding
+    /// whitespace and newlines, nil when nothing usable remains.
+    /// Templates are hand-edited inside source files and settings, and a
+    /// stray trailing newline (Sam's NAS edit of the dltv templates left
+    /// a literal one on the value) otherwise poisons the address built
+    /// from it — the substitution still runs, but the result is not a
+    /// URL the fetch can use. Every read of a template goes through
+    /// here, so the cache key and the built address always agree.
+    public static func trimmedTemplate(_ template: String?) -> String? {
+        guard let trimmed = template?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     /// The template a guide fetch for this source runs under: the source's own when
     /// it declares one, otherwise the global setting's (nil when both are unset).
     public static func effectiveTemplate(for source: LiveSource) -> String? {
-        source.epg ?? LiveGuideSettings.template
+        trimmedTemplate(source.epg) ?? trimmedTemplate(LiveGuideSettings.template)
     }
 
     /// The bundle identity a guide fetch for this source wakes on a refused
@@ -83,7 +96,7 @@ public enum LiveGuide {
     /// fallback builds the same channel's address under the viewer's
     /// global template without disturbing the normal priority.
     static func epgURL(template: String, source: LiveSource, channel: Channel, date: Date) -> URL? {
-        guard canFill(template, for: channel) else { return nil }
+        guard let template = trimmedTemplate(template), canFill(template, for: channel) else { return nil }
         // `{name}` lands in a query value and a channel name is display text —
         // often Chinese, sometimes carrying separators — so it is percent-encoded
         // for a query slot; `{id}` is a URL-safe tvg-id and stays verbatim, as
@@ -294,7 +307,7 @@ public actor LiveGuideStore {
     /// channel. Nil when no fallback applies or the fallback fetch fails
     /// too; the outcome is logged either way.
     private func globalTemplateFallback(source: LiveSource, channel: Channel, date: Date, http: HTTPClient) async -> (Data, URL)? {
-        guard let own = source.epg, let global = LiveGuideSettings.template, global != own,
+        guard let own = LiveGuide.trimmedTemplate(source.epg), let global = LiveGuide.trimmedTemplate(LiveGuideSettings.template), global != own,
               let url = LiveGuide.epgURL(template: global, source: source, channel: channel, date: date) else { return nil }
         Diagnostics.shared.record(.warning, "live-guide", "epg falling back to global template url=\(url.absoluteString)")
         do {
