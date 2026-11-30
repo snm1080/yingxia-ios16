@@ -109,15 +109,28 @@ import TVCore
     /// whose own landing re-arms it unconditionally) stays impossible.
     /// Total spends per play intent are capped regardless of earnings.
     /// Like `siteRecoveryEpisode`, the ledger is reset by `begin(_:)`
-    /// (the intent boundary), never by `stop()`.
+    /// (the intent boundary), never by `stop()`. Build 66 carves out
+    /// the replay target: its spends also live in `replayRescueLedger`,
+    /// which a new intent for the same target inherits rather than
+    /// resetting (see `begin(_:)`), so the cap binds across intents.
     @PerceptionIgnored private var liveReresolveSpends = 0
     /// The playhead position the current recovered play started from —
     /// the resume point for a replay, zero at the live edge. The next
     /// death's position minus this is the pictured playback the last
     /// recovery bought. Nil while no recovery is outstanding.
     @PerceptionIgnored private var liveReresolveRecoveryBase: Double?
+    /// The replay target the current intent is playing, when it is one
+    /// (build 66; see `replayRescueKey`). Set by `begin(_:)`, read by
+    /// the fire path and by `stop()`'s banking. Nil for live plays and
+    /// catalogue episodes, whose rescue state stays per-intent.
+    @PerceptionIgnored private var liveReresolveTargetKey: String?
     private static let liveReresolveSpendCap = 6
     private static let liveReresolveReArmSeconds: Double = 30
+    /// A replay recovery that presented less than this before dying
+    /// never landed — its assignment was dead on arrival — and earns
+    /// an immediate same-budget retry instead of counting as a
+    /// recovery (build 66; see `beginLiveAutoReresolve`).
+    private static let liveReresolveInstantDeathSeconds: Double = 10
     /// The last time each port's by-port owner lookup came back empty.
     /// `prepare(_:)` runs for the player and again for the queued next
     /// episode, and a port with no live owner has none for any of them;
@@ -148,6 +161,53 @@ import TVCore
     private static var siteRecoveryLedger: [String: [Date]] = [:]
     private static let siteRecoverySessionCap = 4
     private static let siteRecoveryMinimumInterval: TimeInterval = 15
+    /// Build 66: the replay rescue ledger, keyed by replay target and
+    /// held outside any play intent. Build 65 kept the spends in a
+    /// field `begin(_:)` reset, so when a death fell through to a
+    /// remedy that restarts playback through `start(_:)` — the
+    /// store's re-resolve, the error page's Try Again, a manual
+    /// re-tap — the new intent was born with a zeroed counter and a
+    /// window-start position: build 65's own export closes with three
+    /// fires all reading spend=1/6 and resume collapsed from 294.6 s
+    /// to 6.2/1.4/1.2, the cap defeated by construction. This ledger
+    /// survives `begin(_:)`: a new intent for the same target
+    /// inherits its spends and its last good position, and the cap
+    /// is enforced against the inherited count, so an exhausted
+    /// target stays exhausted however playback restarts. Process-
+    /// lifetime like the site ledger above; a different programme is
+    /// a different key, and writes prune entries a day old.
+    private struct ReplayRescueLedgerEntry {
+        var spends: Int
+        var lastGoodPosition: Double
+        var updatedAt: Date
+    }
+    private static var replayRescueLedger: [String: ReplayRescueLedgerEntry] = [:]
+    private static let replayRescueLedgerLifetime: TimeInterval = 24 * 60 * 60
+    /// The identity of a replay target: the channel as the guide
+    /// named it, its route path, and the programme window its
+    /// catchup address carries. Host and port are excluded — the
+    /// worker serving the route changes ports across generations
+    /// while the window the address names does not. Nil for anything
+    /// that is not a worker-route replay open.
+    private static func replayRescueKey(_ channel: Channel) -> String? {
+        guard channel.historyContext == nil, isWorkerLiveRoute(channel.url) else { return nil }
+        var key = channel.name + "|" + channel.url.path
+        if let query = channel.url.query, !query.isEmpty { key += "?" + query }
+        return key
+    }
+    /// Banks a target's rescue state. The position only ever moves
+    /// forward — a later, shorter play (an instant death reported
+    /// from wherever it collapsed to) must not drag the resume point
+    /// back toward the window start.
+    private static func recordReplayRescue(key: String, spends: Int, lastGoodPosition: Double) {
+        let now = Date()
+        replayRescueLedger = replayRescueLedger.filter { now.timeIntervalSince($0.value.updatedAt) < replayRescueLedgerLifetime }
+        let previous = replayRescueLedger[key]
+        replayRescueLedger[key] = ReplayRescueLedgerEntry(
+            spends: spends,
+            lastGoodPosition: max(previous?.lastGoodPosition ?? 0, lastGoodPosition),
+            updatedAt: now)
+    }
     var onPlaybackEnded: (() -> Void)?
     var onUnplayableFile: (() -> String?)?
     /// Asks the store to resolve the failed channel's episode afresh, as the
@@ -407,6 +467,24 @@ import TVCore
         savedDownload = channel.url.scheme == DownloadLibrary.scheme
         isLive = channel.playback?.isLive == true || MediaAddress.streamingSchemes.contains(channel.url.scheme?.lowercased() ?? "")
             || LiveCatalog.isRoom(channel.url) || channel.group == L10n.text("Bilibili Live") || MediaDanmakuRegistry.descriptor(for: channel.url)?.live != nil
+        // Build 66: a replay target's rescue ledger lives outside
+        // the intent (see `replayRescueLedger`), so this new intent
+        // inherits what earlier intents for the same programme
+        // spent and where they got to, instead of the reset above
+        // being born again at zero. The inherited position only
+        // raises the resume — the channel's own resume stands when
+        // it reaches further. An intent whose inherited count
+        // already meets the cap is born spent: its deaths surface
+        // the error rather than firing the remedy once more.
+        liveReresolveTargetKey = !isLive ? Self.replayRescueKey(channel) : nil
+        if let targetKey = liveReresolveTargetKey, let entry = Self.replayRescueLedger[targetKey] {
+            liveReresolveSpends = entry.spends
+            if entry.spends >= Self.liveReresolveSpendCap { liveReresolveUsed = true }
+            if entry.lastGoodPosition > 5, entry.lastGoodPosition > (pendingResume ?? 0) {
+                pendingResume = entry.lastGoodPosition
+            }
+            Diagnostics.shared.record(.info, "player", "auto re-resolve inherited spends=\(entry.spends)/\(Self.liveReresolveSpendCap) resume=\(pendingResume ?? 0)")
+        }
         let source = channel.historyContext?.sourceKey
         if !DanmakuSource.has(channel.url), source != Bilibili.siteKey, source != CloudFiles.sourceKey { catalogDanmaku.startAutomatic(channel.historyContext) }
         ErrorReports.shared.playing(live: isLive, format: channel.playback?.format.isEmpty == false ? channel.playback!.format : channel.url.pathExtension,
@@ -696,9 +774,27 @@ import TVCore
         // pictured, so a recovery that died unpictured or almost at
         // once measures ~0 and earns nothing), and the intent's total
         // spends must be under the cap.
+        //
+        // Build 66 adds the replay instant death: a replay recovery
+        // that dies within `liveReresolveInstantDeathSeconds` never
+        // landed — the assignment it was handed was dead on arrival.
+        // Build 65 judged that a spent remedy and let the death fall
+        // through to remedies whose restart reset the ledger (build
+        // 65's export closes on exactly that). It now re-arms in the
+        // same pass instead — the fire below spends the next count
+        // and re-prepares the channel, which is what mints a fresh
+        // assignment — and resumes from the last good position, not
+        // from wherever the stillborn play reported. Live keeps
+        // build 65's rule unchanged.
+        var resumeOverride: Double?
         if liveReresolveUsed, let base = liveReresolveRecoveryBase {
             let played = position - base
-            if played >= Self.liveReresolveReArmSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
+            if !isLive, played < Self.liveReresolveInstantDeathSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
+                liveReresolveUsed = false
+                liveReresolveRecoveryBase = nil
+                resumeOverride = max(position, base)
+                Diagnostics.shared.record(.info, "player", "auto re-resolve instant death played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
+            } else if played >= Self.liveReresolveReArmSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
                 liveReresolveUsed = false
                 liveReresolveRecoveryBase = nil
                 Diagnostics.shared.record(.info, "player", "auto re-resolve re-armed played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
@@ -708,7 +804,7 @@ import TVCore
               let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
         liveReresolveSpends += 1
-        let resumeAt = position
+        let resumeAt = resumeOverride ?? position
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
         preparationStarted = Date()
@@ -718,6 +814,13 @@ import TVCore
             Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=live channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url)) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
         } else {
             Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=replay channel=\(current.name) target=\(current.url.absoluteString) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
+        }
+        // Build 66: bank the spend in the target's out-of-intent
+        // ledger as it is made, together with the position it
+        // resumes from, so a later intent for the same programme
+        // inherits both (see `replayRescueLedger`).
+        if !isLive, let key = liveReresolveTargetKey ?? Self.replayRescueKey(current) {
+            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: resumeAt)
         }
         recovery = Task { [weak self] in
             guard let self else { return }
@@ -1083,6 +1186,17 @@ import TVCore
         discSelectionID = UUID(); discSelection?.cancel(); discSelection = nil; selectingDiscTitle = false
     }
     func stop() {
+        // Build 66: bank the position this intent reached into its
+        // replay target's rescue ledger before anything is torn
+        // down, so a later intent for the same programme resumes
+        // where this one actually got to, not only where its deaths
+        // happened. Spends were banked as they were made, at the
+        // fire; the ledger itself is NOT cleared here — every start
+        // passes through stop(), the restarts included, and clearing
+        // it here would re-create the reset build 66 exists to end.
+        if let key = liveReresolveTargetKey, position > 0 {
+            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: position)
+        }
         updateRuntimePlaybackPins([])
         needsVideoCacheActivation = false
         cachePreparationID = UUID(); cachePreparation?.cancel(); cachePreparation = nil
