@@ -199,12 +199,26 @@ public actor LiveGuideStore {
     public init() {}
 
     public func programs(source: LiveSource, channel: Channel, date: Date, http: HTTPClient = HTTPClient()) async throws -> [LiveProgram] {
-        // The effective template is part of the key: the same source and day can be
-        // answered by the source's own template or by the global fallback, and a
-        // settings change must not be served the other configuration's answer.
-        let key = source.id + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
+        // The key names the channel itself — name first, tvgId only as a
+        // supplement — plus the day and the effective template (the same
+        // source and day can be answered by the source's own template or
+        // by the global fallback, and a settings change must not be
+        // served the other configuration's answer). Build 64: the key
+        // used to carry the tvgId ALONE as the channel's identity, so
+        // every channel in a source that shares a tvgId — or, the common
+        // case, has none — collided into one entry: whichever channel
+        // was opened first (CCTV8 in Sam's report) served its programmes
+        // for all the others, and a channel the service does not index
+        // (文物宝库, which the service answers empty, correctly) never
+        // got its own fetch at all. An empty answer is a real answer:
+        // it is cached and shown as empty, never topped up with another
+        // channel's programmes.
+        let key = source.id + "|" + channel.name + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
             + "|" + (LiveGuide.effectiveTemplate(for: source) ?? "")
-        if let cached = cache[key] { return cached }
+        if let cached = cache[key] {
+            Diagnostics.shared.record(.info, "live-guide", "epg cache hit key=\(key) count=\(cached.count)")
+            return cached
+        }
         guard var url = LiveGuide.epgURL(source: source, channel: channel, date: date) else { return [] }
         #if os(iOS) || os(tvOS)
         // The template's host is the bundle address the entry was written
@@ -215,6 +229,7 @@ public actor LiveGuideStore {
         let (data, _) = try await fetchGuide(url, source: source, channel: channel, date: date, http: http)
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs
+        Diagnostics.shared.record(.info, "live-guide", "epg fetch done key=\(key) count=\(programs.count)")
         return programs
     }
 
