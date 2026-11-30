@@ -294,6 +294,34 @@ public struct Subscription: Codable, Sendable {
         guard let text = raw["spider"]?.string?.components(separatedBy: ";md5;").first else { return nil }
         return try? WebAddress.resolve(text, relativeTo: origin)
     }
+    /// Build 69: live entries that name their bundle get their written
+    /// addresses (playlist, guide template, catchup template) rewritten
+    /// to canonical form, so the saved document outlives the worker
+    /// generation that minted them; consumers resolve at use. Entries
+    /// without a bundle — and entries whose addresses are not worker
+    /// addresses at all — are returned exactly as written.
+    public func canonicalizingLiveAddresses() -> Subscription {
+        var changed = false
+        let rewritten = lives.map { live -> LiveSource in
+            guard let bundleText = live.bundle, let bundle = URL(string: bundleText) else { return live }
+            // The pair is registered as it is canonicalized, so the
+            // canonical form can always be resolved back — a live-only
+            // bundle (no site names it as a spider) is covered too.
+            WorkerAddress.noteBundle(bundle: bundle, origin: origin)
+            let url = WorkerAddress.canonicalURL(live.url, bundle: bundle, origin: origin)
+            let epg = live.epg.map { WorkerAddress.canonicalize($0, bundle: bundle, origin: origin) }
+            let catchup = live.catchup.map { declared in
+                LiveCatchup(type: declared.type, days: declared.days,
+                            source: declared.source.map { WorkerAddress.canonicalize($0, bundle: bundle, origin: origin) })
+            }
+            if url != live.url || epg != live.epg || catchup?.source != live.catchup?.source { changed = true }
+            return LiveSource(name: live.name, url: url, headers: live.headers, epg: epg,
+                              catchup: catchup ?? live.catchup, bundle: live.bundle)
+        }
+        guard changed else { return self }
+        return Subscription(origin: origin, importedAt: importedAt, sites: sites, lives: rewritten, raw: raw)
+    }
+
     public static func parse(_ data: Data, origin: URL) throws -> Subscription {
         let raw: [String: JSONValue]
         do { raw = try SubscriptionDocument.decode(data) } catch {

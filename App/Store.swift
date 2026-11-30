@@ -228,14 +228,14 @@ import TVCore
         var entries = saved ?? [], copies: [String: Subscription] = [:]
         for entry in entries {
             if let data = try? Data(contentsOf: Self.file(for: entry)),
-               let value = try? JSONDecoder().decode(Subscription.self, from: data) { copies[entry.address] = value }
+               let value = try? JSONDecoder().decode(Subscription.self, from: data) { copies[entry.address] = value.canonicalizingLiveAddresses() }
         }
         // Builds before several subscriptions kept one, in subscription.json, and before that in defaults.
         let legacyAddress = saved == nil ? defaults.string(forKey: "subscriptionAddress") : nil
         let legacy = legacyAddress == nil ? nil : (try? Data(contentsOf: Self.legacyFile)) ?? defaults.data(forKey: "subscription")
         if let legacyAddress {
             entries = [SubscriptionEntry(address: legacyAddress)]
-            copies[legacyAddress] = legacy.flatMap { try? JSONDecoder().decode(Subscription.self, from: $0) }
+            copies[legacyAddress] = legacy.flatMap { try? JSONDecoder().decode(Subscription.self, from: $0) }?.canonicalizingLiveAddresses()
         }
         documents = copies
         var restoredGroups = defaults.data(forKey: "localSourceGroups").flatMap { try? JSONDecoder().decode([String: LocalSourceGroup].self, from: $0) } ?? [:]
@@ -292,7 +292,7 @@ import TVCore
         var position = channel.resumePosition
         if position == nil, let context = channel.historyContext,
            let saved = visibleHistory.first(where: { $0.context.id == context.id }),
-           saved.context.episodeID == context.episodeID, saved.context.episodeFlag == context.episodeFlag, saved.resumePosition > 1 {
+           WorkerAddress.matchingKey(saved.context.episodeID) == WorkerAddress.matchingKey(context.episodeID), saved.context.episodeFlag == context.episodeFlag, saved.resumePosition > 1 {
             position = saved.resumePosition
         }
         Diagnostics.shared.record(.info, "music", "listening source \(channel.historyContext?.sourceKey ?? "-") queue=\(queue.tracks.count)")
@@ -350,7 +350,18 @@ import TVCore
         let base = CatalogClient(site: site, origin: config?.origin ?? URL(string: "https://example.invalid/")!, jarURL: config?.spiderURL)
         let client = config.map { base.applying($0) } ?? base
         let plan = try await client.preparePlayback(item.source.episode, forDownload: true)
-        let channel = try await client.resolvePlayback(plan, choice: plan.choices[0])
+        var channel = try await client.resolvePlayback(plan, choice: plan.choices[0])
+        // Build 69: the transfer fetches the address it is handed, so a
+        // worker address is resolved at use here — a queued download
+        // whose episode was resolved under an earlier worker generation
+        // (or stored from one) starts from the bundle's current base.
+        let resolvedURL = await WorkerAddress.resolve(channel.url, http: http)
+        if resolvedURL != channel.url {
+            channel = Channel(name: channel.name, group: channel.group, url: resolvedURL, logo: channel.logo,
+                              tvgId: channel.tvgId, headers: channel.headers, skipScope: channel.skipScope,
+                              historyContext: channel.historyContext, resumePosition: channel.resumePosition,
+                              subtitles: channel.subtitles, playback: channel.playback)
+        }
         // A cloud-drive file downloads straight from its CDN, as it plays: through the plugin's
         // proxy every part costs the embedded runtime download threads and interpreted TLS.
         // A file of a drive in Cloud Files downloads from the address its stream reads.
@@ -957,7 +968,7 @@ import TVCore
             for entry in incoming { documents[entry.address] = nil; subscriptionErrors[entry.address] = nil }
         } else if activate {
             for entry in incoming where documents[entry.address] == nil {
-                if let data = try? Data(contentsOf: Self.file(for: entry)), let copy = try? JSONDecoder().decode(Subscription.self, from: data) { documents[entry.address] = copy }
+                if let data = try? Data(contentsOf: Self.file(for: entry)), let copy = try? JSONDecoder().decode(Subscription.self, from: data) { documents[entry.address] = copy.canonicalizingLiveAddresses() }
             }
         }
         // Restore/undo replaces documents outside keep(_:for:). Their MD5 baselines
@@ -1277,7 +1288,7 @@ import TVCore
     private func remember(_ video: Video, client: CatalogClient, for channel: Channel) {
         guard let context = channel.historyContext else { return }
         if let data = try? JSONEncoder().encode(video) {
-            MediaCache.shared.store(data, for: "detail", kind: .catalog, scope: context.id, ttl: 6 * 3600, ticket: MediaCache.shared.ticket())
+            MediaCache.shared.store(data, for: "detail-v2", kind: .catalog, scope: context.id, ttl: 6 * 3600, ticket: MediaCache.shared.ticket())
         }
         // The Episodes menu's short labels (#318): kept from the episode before on the same video, else worked out off the
         // main thread.
@@ -1402,7 +1413,7 @@ import TVCore
                 let resolved = try await catalog.client.playback(episode)
                 guard !Task.isCancelled, self.episodeRequest == request, self.playing == channel else { return }
                 Diagnostics.shared.record(.info, "player.startup", "entry=reresolve request=\(request) stage=source-ready elapsed=\(Date().timeIntervalSince(sourceStarted)) addr=\(PlaybackFailureDiagnostics.address(resolved.url))")
-                let saved = self.visibleHistory.first { $0.context.id == context.id && $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag }
+                let saved = self.visibleHistory.first { $0.context.id == context.id && WorkerAddress.matchingKey($0.context.episodeID) == WorkerAddress.matchingKey(context.episodeID) && $0.context.episodeFlag == context.episodeFlag }
                 var next = self.catalogChannel(resolved, video: catalog.video, episode: episode, client: catalog.client,
                                                resumePosition: saved?.resumePosition(for: episode))
                 // A fresh request id makes the replay unmistakable even when
@@ -1569,7 +1580,7 @@ import TVCore
         let rebasedReachable = await PlaybackFailureDiagnostics.routeReachable(rebasedURL)
         Diagnostics.shared.record(.info, "player", "site-play escalate rebased addr=\(PlaybackFailureDiagnostics.address(rebasedURL)) reachable=\(rebasedReachable)")
         guard rebasedReachable, playing == channel, let context = channel.historyContext else { return false }
-        let saved = visibleHistory.first { $0.context.id == context.id && $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag }
+        let saved = visibleHistory.first { $0.context.id == context.id && WorkerAddress.matchingKey($0.context.episodeID) == WorkerAddress.matchingKey(context.episodeID) && $0.context.episodeFlag == context.episodeFlag }
         var next = catalogChannel(rebased, video: catalog.video, episode: episode, client: catalog.client,
                                   resumePosition: saved?.resumePosition(for: episode))
         next.playbackRequestID = UUID()
@@ -1737,7 +1748,7 @@ extension Store {
     /// files follow it.
     func playFile(_ file: CloudFile, in folder: CloudFilesFolder) {
         let channel = CloudFiles.channel(file, in: folder.drive, folder: folder.id, folderName: folder.name)
-        let saved = visibleHistory.first { $0.context.id == channel.historyContext?.id && $0.context.episodeID == file.id && !$0.completed }
+        let saved = visibleHistory.first { $0.context.id == channel.historyContext?.id && WorkerAddress.matchingKey($0.context.episodeID) == WorkerAddress.matchingKey(file.id) && !$0.completed }
         filesFolder = folder
         playing = scopedHistoryChannel(saved.map { CloudFiles.channel(file, in: folder.drive, folder: folder.id, folderName: folder.name, resumePosition: $0.resumePosition) } ?? channel)
     }

@@ -152,7 +152,16 @@ actor PosterLoader {
             data = embedded
         }
         else if let saved = try? Data(contentsOf: MusicDownloadLibrary.artworkFile(for: resource.url)) { data = saved }
-        else { data = try await TMDBServiceSettings.posterData(for: resource.url, headers: resource.headers, session: PosterLoader.session) }
+        else {
+            // Build 69: a poster written by a worker (a source's own
+            // artwork host, a live entry's logo) is resolved at fetch —
+            // canonical against its bundle's current base, a written
+            // loopback address relocated — under the resource's own
+            // port-free cache key, so one stored poster keeps working
+            // across worker generations.
+            let target = await WorkerAddress.resolve(resource.url, http: HTTPClient())
+            data = try await TMDBServiceSettings.posterData(for: target, headers: resource.headers, session: PosterLoader.session)
+        }
         try Task.checkCancellation()
         guard revision == disk.revision else { throw CancellationError() }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),

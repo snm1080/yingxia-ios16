@@ -1188,6 +1188,11 @@ extension PlaybackSession {
         if Remux.refusesHDR, Self.refusedMatching != HDRDisplay.matching { Remux.refusesHDR = false }
         #endif
         var address = channel.url
+        // Build 69: resolved at use like the KS session's prepare — a
+        // canonical address against its bundle's current base, a
+        // written loopback address relocated; the written address is
+        // handed on when resolution cannot answer.
+        address = await WorkerAddress.resolve(address, http: HTTPClient())
         do { address = try await EmbeddedJarHost.shared.recoverProxy(address) }
         catch {
             if !Task.isCancelled { Diagnostics.shared.failure("player", "plugin proxy source=\(channel.historyContext?.sourceKey ?? "-")", error) }

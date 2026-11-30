@@ -23,7 +23,14 @@ public struct PosterResource: Hashable, Sendable {
     }
 
     private static func cacheAddress(_ url: URL) -> String {
-        guard url.scheme?.lowercased() == "data" else { return url.absoluteString }
+        // A canonical address keys as itself, token and all: two bundles
+        // can serve the same path, and their artwork is not
+        // interchangeable. A raw loopback address keys port-free
+        // (matchingKey), so a poster stored under one worker generation
+        // is found under the next.
+        guard url.scheme?.lowercased() == "data" else {
+            return WorkerAddress.isCanonical(url) ? url.absoluteString : WorkerAddress.matchingKey(url)
+        }
         // An inline cover can contain hundreds of kilobytes. Keep that payload out
         // of memory-cache keys and the disk index's persisted artwork scope.
         return "data:sha256:" + SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -65,7 +72,11 @@ public struct PosterResource: Hashable, Sendable {
         let text = address as NSString
         let matches = regex.matches(in: address, range: NSRange(location: 0, length: text.length))
         let endpoint = matches.first.map { text.substring(to: $0.range.location) } ?? address
-        guard let url = try? WebAddress.resolve(endpoint, relativeTo: origin) else { return nil }
+        // Build 69: a canonical poster address (WorkerAddress) is kept
+        // verbatim — WebAddress.resolve speaks only http — and resolved
+        // by the loader at fetch time.
+        guard let url = WorkerAddress.isCanonical(endpoint) ? URL(string: endpoint)
+            : try? WebAddress.resolve(endpoint, relativeTo: origin) else { return nil }
         var headers: [String: String] = [:]
         for (index, match) in matches.enumerated() {
             let start = NSMaxRange(match.range)

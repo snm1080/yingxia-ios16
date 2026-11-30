@@ -226,14 +226,35 @@ public actor LiveGuideStore {
         // got its own fetch at all. An empty answer is a real answer:
         // it is cached and shown as empty, never topped up with another
         // channel's programmes.
-        let key = source.id + "|" + channel.name + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
-            + "|" + (LiveGuide.effectiveTemplate(for: source) ?? "")
+        // Build 69: the source component of the key names the entry's
+        // bundle identity (or its port-free address), not `source.id`'s
+        // written address — an entry whose address was rewritten or
+        // relocated between fetches keeps its cached programmes instead
+        // of refetching under a new key. The template component is
+        // port-free for the same reason.
+        let key = source.name + "|" + (source.bundle ?? WorkerAddress.matchingKey(source.url)) + "|" + channel.name + "|" + (channel.tvgId ?? "") + "|" + LiveGuide.dateString(for: date)
+            + "|" + WorkerAddress.matchingKey(LiveGuide.effectiveTemplate(for: source) ?? "")
         if let cached = cache[key] {
             Diagnostics.shared.record(.info, "live-guide", "epg cache hit key=\(key) count=\(cached.count)")
             return cached
         }
+        var source = source
+        #if os(iOS) || os(tvOS)
+        // Build 69: the entry's own address is canonical now; make it
+        // live before the template is filled, so a relative template
+        // resolves against the base the bundle listens on. An absolute
+        // canonical template is resolved after the fill, below.
+        if WorkerAddress.isCanonical(source.url) {
+            source = LiveSource(name: source.name, url: await WorkerAddress.resolve(source.url, http: http),
+                                headers: source.headers, epg: source.epg, catchup: source.catchup, bundle: source.bundle)
+        }
+        #endif
         guard var url = LiveGuide.epgURL(source: source, channel: channel, date: date) else { return [] }
         #if os(iOS) || os(tvOS)
+        // Build 69: a stored template is canonical now; resolve it to
+        // the bundle's current base before the fetch (the wake-up retry
+        // inside `liveData` remains the failure-path backstop).
+        if WorkerAddress.isCanonical(url) { url = await WorkerAddress.resolve(url, http: http) }
         // The template's host is the bundle address the entry was written
         // against; relocate it to the port the bundle listens on now (#485).
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),

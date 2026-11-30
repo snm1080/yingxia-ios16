@@ -30,7 +30,13 @@ public struct MediaDanmakuDescriptor: Sendable, Equatable {
                 if let text = value.string { return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 return value.object?.isEmpty == false
             }
-        let feed = websocket ? nil : suppliedFeed.flatMap { try? WebAddress.resolve($0, relativeTo: URL(string: baseURL)).absoluteString }
+        // Build 69: a canonical feed (WorkerAddress) is kept verbatim —
+        // WebAddress.resolve speaks only http — and resolved at fetch
+        // time in suppliedComments().
+        let feed = websocket ? nil : suppliedFeed.flatMap { text -> String? in
+            if WorkerAddress.isCanonical(text) { return text }
+            return try? WebAddress.resolve(text, relativeTo: URL(string: baseURL)).absoluteString
+        }
         guard live != nil || feed?.isEmpty == false else { return nil }
         self.feed = feed; self.live = live; self.baseURL = baseURL; self.headers = headers
     }
@@ -42,7 +48,14 @@ public extension MediaDanmakuDescriptor {
     /// sources silently. The feed address is minted by the serving worker, so
     /// callers fetch it as playback starts, never later.
     func suppliedComments(session: URLSession = .shared) async -> [Danmaku]? {
-        guard let feed, let url = URL(string: feed) else { return nil }
+        guard let feed else { return nil }
+        // Build 69: the feed address is resolved at use — a canonical
+        // address against the bundle's current base, a written loopback
+        // address relocated — so a feed registered by an earlier worker
+        // generation still answers. Resolution failing keeps the written
+        // address, whose failure is the one this method already reports.
+        let target = await WorkerAddress.resolve(feed, http: HTTPClient())
+        guard let url = URL(string: target) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 30)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         guard let (data, response) = try? await session.data(for: request) else {

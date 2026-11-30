@@ -69,6 +69,10 @@ public actor EmbeddedNodeHost {
             }
         }
         bundleOriginLock.withLock { bundleOrigins = map }
+        // Build 69: the same pairs feed the canonical-address identity
+        // registry, so an address stored in canonical form (a live
+        // entry, a favourite) can be resolved back to its bundle.
+        for pair in map.values { WorkerAddress.noteBundle(bundle: pair.bundleURL, origin: pair.origin) }
         let listing = map.keys.sorted().map { key in
             let pair = map[key]!
             return "\(key) => \(pair.bundleURL.absoluteString) @ \(pair.origin.absoluteString)"
@@ -139,6 +143,16 @@ public actor EmbeddedNodeHost {
         }
         var params = params
         if let path = site.raw["catPawOpen"]?.string { params["catPawOpen"] = path }
+        // Build 69: parameters travel back to the bundle (a play
+        // parameter is the episode address the spider minted at detail
+        // time). Stored addresses are canonical now, so any parameter
+        // carrying one is made live again first — the spider receives
+        // an address on the port its bundle listens on now, never a
+        // form it cannot parse and never the port that died.
+        WorkerAddress.noteBundle(bundle: bundleURL, origin: origin)
+        for key in params.keys where params[key]?.contains(WorkerAddress.scheme + "://") == true {
+            params[key] = await WorkerAddress.resolve(params[key]!, http: http)
+        }
         // Search, play and detail resolves run under a source operation, so
         // cancelling the caller's task fires cancelAndWait into Node and the
         // bundle's handler is told to stop instead of running to completion
@@ -176,7 +190,13 @@ public actor EmbeddedNodeHost {
             throw TVError.unsupported(L10n.text("The plugin returned no content. Try another source."))
         }
         Diagnostics.shared.record(.info, "jar.request", "source=\(site.key) node \(kind) complete duration=\(started.duration(to: .now)) bytes=\(text.utf8.count)")
-        return try JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
+        let decoded = try JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
+        // Build 69: every worker address in the answer is canonicalized
+        // under this bundle before the answer travels on — episode ids,
+        // posters, feeds, stream addresses — so what gets stored and
+        // displayed outlives the worker that minted it. Consumers
+        // resolve at use (see WorkerAddress).
+        return WorkerAddress.canonicalize(.object(decoded), bundle: bundleURL, origin: origin).object ?? decoded
     }
 
     /// The `/call` body for one bundle: downloads it, derives the profile identity the

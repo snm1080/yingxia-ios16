@@ -127,7 +127,10 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
     /// just because a source now gives it the saved numeric index.
     public func episode(in episodes: [Episode]) -> Episode? {
         let matches = episodes.filter { $0.flag == episodeFlag && $0.name == episodeName }
-        if let exact = matches.first(where: { $0.id == episodeID }) { return exact }
+        // Build 69: the saved id and a fresh listing's id may be two
+        // writings of one worker address (canonical, or loopback under
+        // different ports); the exact match compares port-free.
+        if let exact = matches.first(where: { WorkerAddress.matchingKey($0.id) == WorkerAddress.matchingKey(episodeID) }) { return exact }
         return matches.count == 1 ? matches.first : nil
     }
 }

@@ -562,7 +562,11 @@ public struct CatalogClient: Sendable {
             return video
         }
         let scope = EpisodeSkipSettings.scope(origin: origin, source: site.sourceKey, video: id)
-        if cached, let data = MediaCache.shared.data(for: "detail", kind: .catalog, scope: scope),
+        // Build 69: the cache key carries a version so details cached by
+        // earlier builds — episode addresses with a dead worker's port
+        // written into them — are never read again. The TTL was only six
+        // hours; the bump costs one refetch per title.
+        if cached, let data = MediaCache.shared.data(for: "detail-v2", kind: .catalog, scope: scope),
            let video = try? JSONDecoder().decode(Video.self, from: data), video.id == id { return video }
         var json = try await request(["ac": "detail", "ids": id])
         if let list = json["list"]?.array {
@@ -659,6 +663,15 @@ public struct CatalogClient: Sendable {
             }
             let rawResult = try await request(params)
             let result = PlaybackNormalization.payload(rawResult)
+            // Build 69: the funnel's answer is canonical. The fields this
+            // call consumes immediately — choice addresses, the DASH
+            // companions, the encrypted file's backups — are made live
+            // again here (the Node normalizer and the decrypt path speak
+            // only http), while the fields that outlive the call — the
+            // danmaku feed, the subtitle files — keep the canonical form
+            // below and resolve at their own point of use.
+            let liveResult = await WorkerAddress.resolve(.object(rawResult), http: http).object ?? rawResult
+            let liveFields = PlaybackNormalization.payload(liveResult)
             // Python and other catalog sources return ordered image protocols and image arrays.
             // Inspect the original envelope before the video normalizer flattens its headers or URLs.
             if let reading = ReadingMedia.normalize(.object(rawResult),
@@ -675,11 +688,11 @@ public struct CatalogClient: Sendable {
             let prefix = result["playUrl"]?.string ?? ""
             let click = Self.playbackClick(site: site, result: result)
             if prefix.hasPrefix("json:") || prefix.hasPrefix("parse:") {
-                let choices = PlaybackChoice.parse(result["url"], prefix: "", fallbackName: episode.name)
+                let choices = PlaybackChoice.parse(liveFields["url"], prefix: "", fallbackName: episode.name)
                 guard !choices.isEmpty else { throw TVError.unsupported(L10n.text("The API did not return a single playback URL.")) }
                 return PlaybackPlan(choices: choices, headers: headers, group: episode.flag, requiresWebDetection: true, click: click, webPlayURL: prefix)
             }
-            var choices = PlaybackChoice.parse(result["url"], prefix: prefix, fallbackName: episode.name)
+            var choices = PlaybackChoice.parse(liveFields["url"], prefix: prefix, fallbackName: episode.name)
             // The portable desktop normalizer accepts wrapped answers, one-element arrays,
             // quality objects and separate companion audio, preserving opaque signed URLs.
             let requestValue: [String: JSONValue] = ["sourceId": .string(origin.absoluteString), "siteKey": .string(site.sourceKey),
@@ -688,12 +701,12 @@ public struct CatalogClient: Sendable {
                 "isLive": .bool(PlaybackSourceContext.isLive(route: site.raw["catPawOpen"]?.string ?? site.api,
                     fields: site.raw, group: episode.flag))]
             if prefix.isEmpty {
-                choices = try await PlaybackNormalization.choices(result: rawResult, request: requestValue, headers: headers,
+                choices = try await PlaybackNormalization.choices(result: liveResult, request: requestValue, headers: headers,
                     baseURL: URL(string: site.api, relativeTo: origin)?.absoluteURL ?? origin, name: episode.name)
             }
             guard !choices.isEmpty else { throw TVError.unsupported(L10n.text("The API did not return a single playback URL.")) }
             let duration = result["duration"]?.double.flatMap { $0 > 0 ? $0 : nil }
-            let danmaku = result["danmaku"]?.string
+            let danmaku = liveFields["danmaku"]?.string
             let mediaDanmaku = MediaDanmakuDescriptor(result: result, baseURL: site.api, headers: headers)
             if let mediaDanmaku {
                 for choice in choices {
@@ -701,7 +714,7 @@ public struct CatalogClient: Sendable {
                 }
             }
             // Separate video and audio files (DASH), which the app describes as HLS for the player.
-            if let dash = result["dash"]?.object {
+            if let dash = liveFields["dash"]?.object {
                 do {
                     guard let master = try await DashStreams.stream(dash, headers: headers, danmaku: danmaku, session: http.session) else {
                         throw TVError.unsupported(L10n.text("The API did not return a single playback URL."))
@@ -718,7 +731,7 @@ public struct CatalogClient: Sendable {
             if let key = result["decryptKey"]?.string, !key.isEmpty {
                 do {
                     let remote = try WebAddress.resolve(choices[0].address)
-                    let backups = (result["backupUrls"]?.array ?? []).compactMap { $0.string.flatMap { try? WebAddress.resolve($0) } }
+                    let backups = (liveFields["backupUrls"]?.array ?? []).compactMap { $0.string.flatMap { try? WebAddress.resolve($0) } }
                     let address: URL
                     if forDownload {
                         address = try await HongguoMedia.shared.prepare(url: remote, backups: backups, key: key, headers: headers, http: http)

@@ -1591,6 +1591,16 @@ import TVCore
         var address = channel.url
         var headers = channel.headers
         try Task.checkCancellation()
+        // Build 69: the address is resolved at use before anything else
+        // sees it — a canonical address (a stored live entry, a
+        // favourite, a history channel) against its bundle's current
+        // base, waking the bundle when it has no live worker; a written
+        // loopback address relocated as below. Session prefetch comes
+        // through this same prepare, so the next episode's address is
+        // resolved by the same rule. Resolution failing hands the
+        // written address on, and the relocate/revive steps below keep
+        // their say over it.
+        address = await WorkerAddress.resolve(address, http: HTTPClient())
         // A source's HTTP URL is already a native FFmpeg input. Only relocate
         // a suspended local server; keep its path, selected quality and query.
         if address.scheme == "http", ["127.0.0.1", "localhost"].contains(address.host ?? ""),
@@ -1627,6 +1637,10 @@ import TVCore
             return Prepared(url: disc.playbackURL, headers: [:], backingURL: address, backingHeaders: headers, disc: disc)
         }
         var descriptor = channel.playback
+        // Build 69: the companion audio address resolves by the same
+        // rule as the main address (the relocate below stays as the
+        // second opinion it has always been).
+        if let audio = descriptor?.audioURL { descriptor?.audioURL = await WorkerAddress.resolve(audio, http: HTTPClient()) }
         if let audio = descriptor?.audioURL, audio.scheme == "http", ["127.0.0.1", "localhost"].contains(audio.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(audio) { descriptor?.audioURL = relocated }
         let next = Channel(name: channel.name, group: channel.group, url: address, logo: channel.logo, headers: headers,
@@ -1734,7 +1748,7 @@ import TVCore
         guard let (next, _) = upcoming else { return false }
         if next == channel { return playUpcoming() }
         guard let wanted = channel.historyContext, let prepared = next.historyContext,
-              wanted.id == prepared.id, wanted.episodeID == prepared.episodeID,
+              wanted.id == prepared.id, WorkerAddress.matchingKey(wanted.episodeID) == WorkerAddress.matchingKey(prepared.episodeID),
               wanted.episodeFlag == prepared.episodeFlag else { return false }
         return playUpcoming()
     }

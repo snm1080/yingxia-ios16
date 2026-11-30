@@ -120,7 +120,9 @@ public enum FavoriteItem: Codable, Hashable, Sendable, Identifiable {
         switch self {
         case .live(let channel):
             if LiveCatalog.isRoomAddress(channel.url) { return "live|" + channel.url.absoluteString }
-            return "live|" + channel.id
+            // Build 69: the key names the channel port-free, so the same
+            // channel saved under two worker generations is one item.
+            return "live|" + channel.group + "|" + channel.name + "|" + WorkerAddress.matchingKey(channel.url)
         case .video(let video):
             return "video|" + EpisodeSkipSettings.scope(origin: video.origin, source: video.sourceKey, video: video.videoID)
         case .episode(let episode):
@@ -138,10 +140,32 @@ public enum FavoriteItem: Codable, Hashable, Sendable, Identifiable {
     public func matches(_ other: FavoriteItem) -> Bool {
         switch (self, other) {
         case (.live(let saved), .live(let channel)):
-            return saved.id == channel.id || (LiveCatalog.isRoomAddress(channel.url) && saved.url == channel.url)
+            // Build 69: two writings of one channel — canonical, or
+            // loopback under different ports — are the same favourite.
+            let savedKey = saved.group + "|" + saved.name + "|" + WorkerAddress.matchingKey(saved.url)
+            let channelKey = channel.group + "|" + channel.name + "|" + WorkerAddress.matchingKey(channel.url)
+            return savedKey == channelKey || (LiveCatalog.isRoomAddress(channel.url) && saved.url == channel.url)
         default:
             return key == other.key
         }
+    }
+
+    /// Build 69: a saved live channel whose address a bundle worker
+    /// minted is rewritten to canonical form when the listing registry
+    /// can still name its bundle (a channel saved this session, from
+    /// the list that recorded it). One the registry cannot attribute
+    /// keeps its written address — playback resolves or relocates it at
+    /// use, and the port-free key above keeps it one item either way.
+    public func canonicalizingLiveAddress() -> FavoriteItem {
+        guard case .live(let channel) = self, WorkerAddress.isLoopbackWorker(channel.url),
+              let entry = LiveBundleSources.entry(for: channel), let bundle = URL(string: entry.identity) else { return self }
+        WorkerAddress.noteBundle(bundle: bundle, origin: entry.source.url)
+        let url = WorkerAddress.canonicalURL(channel.url, bundle: bundle, origin: entry.source.url)
+        let logo = channel.logo.map { WorkerAddress.canonicalURL($0, bundle: bundle, origin: entry.source.url) }
+        guard url != channel.url || logo != channel.logo else { return self }
+        return .live(Channel(name: channel.name, group: channel.group, url: url, logo: logo, tvgId: channel.tvgId,
+                             headers: channel.headers, skipScope: channel.skipScope, historyContext: channel.historyContext,
+                             resumePosition: channel.resumePosition, subtitles: channel.subtitles, playback: channel.playback))
     }
 }
 
@@ -164,9 +188,9 @@ struct FavoriteDocument: Codable {
         var migrated = false
         if let data = defaults.data(forKey: Self.storageKey) {
             if let document = try? JSONDecoder().decode(FavoriteDocument.self, from: data), document.version == 2 {
-                items = document.items
+                items = document.items.map { $0.canonicalizingLiveAddress() }
             } else if let channels = try? JSONDecoder().decode([Channel].self, from: data) {
-                items = channels.map { .live($0) }
+                items = channels.map { FavoriteItem.live($0).canonicalizingLiveAddress() }
                 migrated = true
             }
         }
@@ -202,6 +226,7 @@ struct FavoriteDocument: Codable {
 
     public func toggle(_ item: FavoriteItem) {
         guard isEnabled else { return }
+        let item = item.canonicalizingLiveAddress()
         if case .episode(let episode) = item { toggle(.video(episode.video)); return }
         if case .video(let video) = item, contains(item) { removeTitle(video); return }
         if let index = items.firstIndex(where: { $0.matches(item) }) { items.remove(at: index) }

@@ -91,16 +91,17 @@ public struct HTTPClient: Sendable {
     }
     public func subscription(_ url: URL) async throws -> Subscription {
         let (data, finalURL) = try await get(url, headers: ["User-Agent": Self.subscriptionUserAgent])
-        if let bundle = CatPawOpen.bundle(data, at: finalURL) { return try await CatPawOpen.subscription(bundle: bundle, origin: finalURL, http: self) }
-        return try await Subscription.parse(data, origin: finalURL).sniffingScripts(http: self)
+        if let bundle = CatPawOpen.bundle(data, at: finalURL) { return try await CatPawOpen.subscription(bundle: bundle, origin: finalURL, http: self).canonicalizingLiveAddresses() }
+        return try await Subscription.parse(data, origin: finalURL).sniffingScripts(http: self).canonicalizingLiveAddresses()
     }
     public func channels(_ source: LiveSource) async throws -> [Channel] {
         if let platform = source.platform { return try await LiveCatalog.channels(platform) }
         var url = source.url
         #if os(iOS) || os(tvOS)
-        // A bundle-hosted playlist's written address names the port the bundle
-        // listened on when the entry was saved; relocate it before fetching,
-        // the same courtesy playback extends to episode addresses (#485).
+        // Build 69: a bundle entry's stored address is canonical now;
+        // resolve it to the base the bundle listens on before fetching.
+        // A raw loopback address keeps the relocate courtesy below.
+        if WorkerAddress.isCanonical(url) { url = await WorkerAddress.resolve(url, http: self) }
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif

@@ -80,6 +80,10 @@ enum SubtitleFile {
     /// A subtitle file's bytes, counted as they arrive: one that grows past `limit` is dropped then, not once it has
     /// all been held in memory. A Content-Length over the limit is refused before the body.
     static func download(_ url: URL, headers: [String: String], session: URLSession = .shared, limit: Int = largest) async throws -> Data {
+        // Build 69: a subtitle file offered beside the video carries its
+        // worker's address; resolve it at use (canonical or written
+        // loopback alike), falling back to the written address.
+        let url = await WorkerAddress.resolve(url, http: HTTPClient())
         var request = URLRequest(url: url, timeoutInterval: 8)
         // A plugin's loopback proxy wants none; a drive's CDN wants the video's.
         if !["127.0.0.1", "localhost"].contains(url.host() ?? "") { headers.forEach { request.setValue($1, forHTTPHeaderField: $0) } }

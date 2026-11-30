@@ -432,6 +432,28 @@ private struct TVChannelGuide: View {
     }
 }
 
+/// Build 69: a channel logo whose written address may belong to a
+/// worker generation that has since moved — resolved at display
+/// (canonical against its bundle's current base, a written loopback
+/// address relocated), with the written address as the fallback the
+/// loader starts from.
+private struct ResolvingLogoImage<Content: View>: View {
+    let url: URL
+    @ViewBuilder let content: (Image) -> Content
+    @State private var target: URL?
+    var body: some View {
+        AsyncImage(url: target ?? url) { phase in
+            WithPerceptionTracking {
+                if let image = phase.image { content(image) }
+            }
+        }
+        .task(id: url) {
+            let resolved = await WorkerAddress.resolve(url, http: HTTPClient())
+            if resolved != url { target = resolved }
+        }
+    }
+}
+
 private struct TVGuideLogo: View {
     let channel: Channel
     let size: CGFloat
@@ -441,12 +463,8 @@ private struct TVGuideLogo: View {
                 Text(String(channel.name.prefix(1))).font(.system(size: size * 0.55, weight: .bold))
                     .foregroundStyle(Color.white)
                 if let url = channel.logo {
-                    AsyncImage(url: url) { phase in
-                        WithPerceptionTracking {
-                            if let image = phase.image {
-                                image.resizable().scaledToFit().padding(5).background(TVStyle.raised)
-                            }
-                        }
+                    ResolvingLogoImage(url: url) { image in
+                        image.resizable().scaledToFit().padding(5).background(TVStyle.raised)
                     }
                 }
             }.frame(width: size, height: size)
@@ -715,13 +733,9 @@ struct ChannelLogo: View {
                 Text(String(channel.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
                     .font(.system(size: size * 0.4, weight: .bold, design: .rounded)).foregroundStyle(.white)
                 if let logo = channel.logo {
-                    AsyncImage(url: logo) { phase in
-                        WithPerceptionTracking {
-                            if let image = phase.image {
-                                image.resizable().scaledToFit().padding(size * 0.12)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.white.opacity(0.95))
-                            }
-                        }
+                    ResolvingLogoImage(url: logo) { image in
+                        image.resizable().scaledToFit().padding(size * 0.12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.white.opacity(0.95))
                     }
                 }
             }
