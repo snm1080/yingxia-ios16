@@ -427,11 +427,21 @@ import TVCore
     }
     private func loadSourceDanmaku() async {
         guard LocalDanmakuPreferences.enabled(), LocalDanmakuPreferences.builtinEnabled(), !sourceDanmakuLoaded,
-              let channel = sourceChannel, DanmakuSource.has(channel.url) else { return }
+              let channel = sourceChannel else { return }
         if let sourceDanmakuLoading { await sourceDanmakuLoading.value; return }
         let active = sourceDanmakuGeneration
         let task = Task { [weak self] in
-            guard let comments = await DanmakuSource.comments(for: channel.url), !Task.isCancelled, let self,
+            // The play result's own comment feed is registered for this exact
+            // media address and outranks the title match, so fetch it first,
+            // now, while the worker that minted the address is still alive.
+            // A failed or empty feed falls back to the registered Bilibili
+            // track, silently; the automatic title match behind both (and an
+            // explicit user choice above both) is untouched. Neither path
+            // consults the danmaku API configuration, so a source's own
+            // comments appear even with no API configured.
+            var loaded = await MediaDanmakuRegistry.descriptor(for: channel.url)?.suppliedComments()
+            if loaded == nil { loaded = await DanmakuSource.comments(for: channel.url) }
+            guard let comments = loaded, !Task.isCancelled, let self,
                   self.sourceDanmakuGeneration == active, !self.catalogDanmaku.selection.hasExplicitChoice,
                   LocalDanmakuPreferences.enabled(), LocalDanmakuPreferences.builtinEnabled() else { return }
             self.sourceDanmaku = comments; self.sourceDanmakuLoaded = true

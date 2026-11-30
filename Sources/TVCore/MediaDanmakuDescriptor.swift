@@ -35,6 +35,37 @@ public struct MediaDanmakuDescriptor: Sendable, Equatable {
         self.feed = feed; self.live = live; self.baseURL = baseURL; self.headers = headers
     }
 }
+public extension MediaDanmakuDescriptor {
+    /// Downloads the source-supplied comment feed and parses it with the shared
+    /// danmaku parser (Bilibili-style XML, dandanplay JSON). Returns nil on any
+    /// failure and for an empty feed, so callers fall back to their other comment
+    /// sources silently. The feed address is minted by the serving worker, so
+    /// callers fetch it as playback starts, never later.
+    func suppliedComments(session: URLSession = .shared) async -> [Danmaku]? {
+        guard let feed, let url = URL(string: feed) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        guard let (data, response) = try? await session.data(for: request) else {
+            Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=network")
+            return nil
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=http-\((response as? HTTPURLResponse)?.statusCode ?? -1)")
+            return nil
+        }
+        guard let parsed = try? CatalogDanmakuParser.parse(data), !parsed.isEmpty else {
+            Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=unusable bytes=\(data.count)")
+            return nil
+        }
+        Diagnostics.shared.record(.info, "danmaku", "event=supplied-feed feed=\(feed) comments=\(parsed.count) bytes=\(data.count)")
+        return parsed.map { comment in
+            Danmaku(time: comment.time,
+                    position: comment.mode == .top ? .top : comment.mode == .bottom ? .bottom : .scroll,
+                    color: comment.color, text: comment.text)
+        }
+    }
+}
+
 public enum MediaDanmakuRegistry {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: MediaDanmakuDescriptor] = [:]
