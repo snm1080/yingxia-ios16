@@ -18,21 +18,40 @@ import TVCore
 /// system recognizer's bookkeeping with an orientation re-assertion after
 /// each mismatched exit; the wedge survived that too.
 ///
-/// So build 60 stops depending on the system recognizer's health at all —
-/// the shape MiraPlay ships, whose back gesture cannot wedge because it
-/// never was the system's: each navigation controller carries a left-edge
-/// pan of our own as its swipe-back channel, and the controller's
-/// interactive pop recognizer is disabled, so healthy and wedged sessions
-/// behave identically and there is no pair of recognizers to race. A
-/// horizontal-dominant drag of `threshold` points or more pops the stack
+/// Build 60 stopped depending on the system recognizer's health at all:
+/// each navigation controller carried a left-edge pan of our own
+/// (`UIScreenEdgePanGestureRecognizer`) as its swipe-back channel, with
+/// the controller's interactive pop recognizer disabled, so healthy and
+/// wedged sessions behaved identically. On device the healthy state
+/// worked — the gesture fired five pops — but after the first mismatched
+/// exit, every `touchesBegan` on every detail-page navigation controller
+/// found that recognizer **already in `state = failed`**, and it never
+/// fired again. The wedge is not specific to the system pop recognizer:
+/// it kills the whole `UIScreenEdgePanGestureRecognizer` channel —
+/// UIKit's internal touch-down gate for screen-edge recognizers — while
+/// plain pan recognizers keep working in the same wedged state (the
+/// detail page still scrolls). That is also why MiraPlay's back gesture
+/// cannot wedge: it is a plain pan (`PanGestureView`), not an edge
+/// recognizer at all.
+///
+/// So build 61 keeps build 60's ownership shape and swaps only the
+/// recognizer class: a plain `UIPanGestureRecognizer` on each navigation
+/// controller's view, doing its own edge-start filtering — a touch
+/// sequence that starts outside the left `edgeWidth`-point strip is
+/// failed at `touchesBegan`, before it can compete with anything, and a
+/// sequence whose movement turns vertical-dominant while still possible
+/// fails itself, so the scroll view's pan wins vertical drags
+/// deterministically instead of racing ours to the begin threshold. No
+/// `require(toFail:)` chain anywhere. A horizontal-dominant drag of
+/// `threshold` points or more starting inside the strip pops the stack
 /// programmatically, once, with an in-flight guard that ignores further
 /// triggers until the pop transition completes. The navigation bar's back
 /// button is a separate, programmatic path and is unaffected.
 ///
-/// The disabled state is enforced, not assumed: at attach time, again on
-/// every installation pass (a pass runs when the scene becomes active and
-/// after each player dismissal settles, right after
-/// `PlayerOrientation.restoreInteractivePopGesture` has written
+/// The system recognizer's disabled state is enforced, not assumed: at
+/// attach time, again on every installation pass (a pass runs when the
+/// scene becomes active and after each player dismissal settles, right
+/// after `PlayerOrientation.restoreInteractivePopGesture` has written
 /// `isEnabled = true` back onto the topmost stack), and once more at the
 /// start of every touch sequence the fallback sees, in case UIKit's own
 /// transition bookkeeping re-enabled the system recognizer in between.
@@ -48,13 +67,18 @@ import TVCore
 /// The chain stays instrumented under the `fallback` Diagnostics category —
 /// one summary line per installation pass, one line per attach, touch-level
 /// lines (`touchesBegan` and friends, `reset()`, a `state` observer), one
-/// line per guard exit, and `own-gesture pop fired` when the gesture pops —
-/// because the first device test of the uninstrumented version never fired
-/// at all and the log could not say which link had eaten the touch.
+/// line per guard exit (including `edge pan ignored` for sequences that
+/// start outside the strip), and `own-gesture pop fired` when the gesture
+/// pops — because the first device test of the uninstrumented version never
+/// fired at all and the log could not say which link had eaten the touch.
 @MainActor
 enum PopGestureFallback {
     /// The rightward distance a drag must cover before the gesture pops.
     private static let threshold: CGFloat = 50
+    /// The left-edge strip a touch sequence must start inside for the
+    /// gesture to consider it at all; anything wider is a page gesture,
+    /// failed at `touchesBegan` so it never competes with scrolling.
+    private static let edgeWidth: CGFloat = 32
 
     static func installInActiveScene() {
         guard let scene = UIApplication.shared.appWindowScene else {
@@ -83,8 +107,8 @@ enum PopGestureFallback {
         Diagnostics.shared.record(.info, "fallback", "install pass source=\(source) keyWindow=present root=\(String(describing: type(of: root))) navControllers=\(navControllers) attached=\(attached) alreadyAttached=\(alreadyAttached)")
     }
 
-    /// Adds our edge pan to one controller, unless it already carries one,
-    /// and (re)disables the controller's system pop recognizer either way:
+    /// Adds our pan to one controller, unless it already carries one, and
+    /// (re)disables the controller's system pop recognizer either way:
     /// ours is the only swipe-back channel on a covered controller, and the
     /// disabled state does not survive on its own — the player's settle
     /// path and UIKit's transition bookkeeping both write `isEnabled =
@@ -132,11 +156,13 @@ enum PopGestureFallback {
         }
     }
 
-    /// The swipe-back recognizer itself, carrying its own per-gesture
-    /// state. It is retained by the navigation controller's view like the
-    /// system pop recognizer beside it, and holds the controller weakly,
-    /// so its lifetime is exactly the controller's.
-    private final class FallbackEdgePan: UIScreenEdgePanGestureRecognizer {
+    /// The swipe-back recognizer itself: a plain pan (build 61 — the
+    /// screen-edge subclass wedged with the system recognizer, see the
+    /// type comment above) carrying its own per-gesture state and its own
+    /// edge filtering. It is retained by the navigation controller's view
+    /// like the system pop recognizer beside it, and holds the controller
+    /// weakly, so its lifetime is exactly the controller's.
+    private final class FallbackEdgePan: UIPanGestureRecognizer {
         weak var navigation: UINavigationController?
         private var fired = false
         /// A pop this recognizer started is still animating: further
@@ -150,17 +176,34 @@ enum PopGestureFallback {
         /// One touchesMoved line per touch sequence is enough to prove the
         /// recognizer is being fed; the rest would flood the export.
         private var loggedMove = false
+        /// Where the current touch sequence started, in the view's
+        /// coordinates, captured at `touchesBegan`. The edge filter and
+        /// the direction arbitration both measure from here.
+        private var startPoint: CGPoint?
+        /// The current sequence started outside the edge strip and was
+        /// failed at `touchesBegan`; it is ignored to its end.
+        private var ignored = false
+        /// One `edge pan ignored` line per sequence, not per touch event.
+        private var loggedIgnored = false
+        /// How far a still-possible sequence must travel, vertical-
+        /// dominant, before it fails itself and hands the drag to the
+        /// scroll view's pan. Small enough to decide before the pan's own
+        /// begin threshold is in play, large enough that the opening
+        /// jitter of a horizontal drag does not trip it.
+        private let directionDecisionDistance: CGFloat = 6
 
         init(navigation: UINavigationController) {
             self.navigation = navigation
             super.init(target: nil, action: nil)
-            edges = .left
+            maximumNumberOfTouches = 1
             addTarget(self, action: #selector(handle(_:)))
-            // No failure requirement on the system recognizer: there is
-            // nothing to stand behind any more. The system recognizer on
-            // this controller is disabled (see `attach`), so this pan is
-            // the swipe-back channel, in healthy sessions and wedged ones
-            // alike.
+            // No failure requirement on the system recognizer, and none on
+            // the scroll view's pan either: the system recognizer on this
+            // controller is disabled (see `attach`), and arbitration with
+            // scrolling is this class's own state machine (edge strip at
+            // `touchesBegan`, vertical self-fail in `touchesMoved`), so
+            // this pan is the swipe-back channel, in healthy sessions and
+            // wedged ones alike.
         }
 
         // Touch-level instrumentation. Unlike the action callback below,
@@ -188,9 +231,39 @@ enum PopGestureFallback {
             }
             super.touchesBegan(touches, with: event)
             Diagnostics.shared.record(.info, "fallback", "edge pan touchesBegan nav=\(navigation.map { PopGestureFallback.pointerTag($0) } ?? "gone") state=\(PopGestureFallback.stateName(state))")
+            // The edge filter a screen-edge recognizer would have applied
+            // internally, done by hand: a sequence starting outside the
+            // strip is a page gesture, not a swipe-back. Fail it now —
+            // before it can begin — so it never competes with the page's
+            // own scrolling and swiping for the rest of the sequence.
+            if startPoint == nil, let touch = touches.first, let view {
+                let start = touch.location(in: view)
+                startPoint = start
+                if start.x > PopGestureFallback.edgeWidth {
+                    ignored = true
+                    if !loggedIgnored {
+                        loggedIgnored = true
+                        Diagnostics.shared.record(.info, "fallback", "edge pan ignored startX=\(Int(start.x))")
+                    }
+                    state = .failed
+                }
+            }
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            // Direction arbitration while the sequence is still undecided:
+            // a vertical-dominant drag belongs to the scroll view. Fail
+            // before `super` can begin the pan on it, so the scroll pan
+            // takes the sequence instead of being cancelled by ours.
+            if state == .possible, !ignored, let start = startPoint,
+               let touch = touches.first, let view {
+                let current = touch.location(in: view)
+                let dx = current.x - start.x, dy = current.y - start.y
+                if abs(dy) >= directionDecisionDistance, abs(dy) > abs(dx) {
+                    state = .failed
+                    return
+                }
+            }
             super.touchesMoved(touches, with: event)
             guard !loggedMove else { return }
             loggedMove = true
@@ -210,16 +283,19 @@ enum PopGestureFallback {
         override func reset() {
             super.reset()
             loggedMove = false
+            startPoint = nil
+            ignored = false
+            loggedIgnored = false
             Diagnostics.shared.record(.info, "fallback", "edge pan reset maxTranslationX=\(Int(maxTranslationX))")
         }
 
-        @objc private func handle(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        @objc private func handle(_ gesture: UIPanGestureRecognizer) {
             switch gesture.state {
             case .began:
                 fired = false
                 blockedInFlight = false
                 maxTranslationX = 0
-                Diagnostics.shared.record(.info, "fallback", "edge pan began nav=\(navigation.map { PopGestureFallback.pointerTag($0) } ?? "gone") startX=\(Int(gesture.location(in: gesture.view).x)) depth=\(navigation?.viewControllers.count ?? 0)")
+                Diagnostics.shared.record(.info, "fallback", "edge pan began nav=\(navigation.map { PopGestureFallback.pointerTag($0) } ?? "gone") startX=\(Int(startPoint?.x ?? gesture.location(in: gesture.view).x)) depth=\(navigation?.viewControllers.count ?? 0)")
                 if navigation == nil {
                     Diagnostics.shared.record(.warning, "fallback", "guard exit noNavigation at began")
                 }
