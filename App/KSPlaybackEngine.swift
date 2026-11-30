@@ -2,6 +2,7 @@
 import Foundation
 import Perception
 import UIKit
+import AVFoundation
 import AVKit
 import TVCore
 import KSPlayer
@@ -314,6 +315,13 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                 self.seek(to: target)
             }
         }
+        // The core reports its own route-change handling (state, decision,
+        // engine state) through this hook; observeAudioRouteChanges() below
+        // covers the app's side of the same notification.
+        player.audioRouteDiagnostic = { message in
+            Diagnostics.shared.record(.info, "player.audio", message)
+        }
+        observeAudioRouteChanges()
         player.playbackRate = speed
         player.playbackVolume = volume
         player.isMuted = muted || audioOff
@@ -347,7 +355,10 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         thumbnailReader?.cancel(); thumbnailReader = nil
         let cancelled = [currentSeek, pendingSeek].compactMap { $0 }
         currentSeek = nil; pendingSeek = nil; seekSequence += 1; renderingTimeline &+= 1
-        core?.delegate = nil; core?.playbackCommand = nil; core?.seekCommand = nil
+        core?.delegate = nil; core?.playbackCommand = nil; core?.seekCommand = nil; core?.audioRouteDiagnostic = nil
+        #if !os(macOS)
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+        #endif
         core?.pipController?.stopPictureInPicture(); observedPiP = nil
         core?.shutdown(); core?.view?.removeFromSuperview(); core = nil; options = nil
         failedVideo = false; decoderDiagnosticCount = 0; decoderStartLogged = false; pictureWatchdog = PlaybackPictureWatchdog(); startupStages = []
@@ -366,6 +377,45 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         renderingRevision = UUID()
         for request in cancelled { request.completion(false) }
     }
+    #if !os(macOS)
+    /// The core logs its route-change handling only to KSLog, which never
+    /// reaches the diagnostics export; its audioRouteDiagnostic hook covers
+    /// the player's side. This app-side observer proves the system
+    /// notification arrived at all, and what the route became: an app line
+    /// with no matching player line means the notification never reached
+    /// the player instance.
+    private func observeAudioRouteChanges() {
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChanged(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+    }
+
+    @objc nonisolated private func audioRouteChanged(_ notification: Notification) {
+        let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+        let previous = (notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?
+            .outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",") ?? "none"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+                .map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+            Diagnostics.shared.record(.info, "player.audio",
+                "event=app-route-change reason=\(reason.map { "\(Self.audioRouteReasonName($0))(\($0))" } ?? "missing") outputs=\(outputs) previous=\(previous) core=\(core.map { "\($0.playbackState)" } ?? "none") wantsPlaying=\(wantsPlaying)")
+        }
+    }
+
+    private static func audioRouteReasonName(_ raw: UInt) -> String {
+        switch AVAudioSession.RouteChangeReason(rawValue: raw) {
+        case .unknown: return "unknown"
+        case .newDeviceAvailable: return "newDeviceAvailable"
+        case .oldDeviceUnavailable: return "oldDeviceUnavailable"
+        case .categoryChange: return "categoryChange"
+        case .override: return "override"
+        case .wakeFromSleep: return "wakeFromSleep"
+        case .noSuitableRouteForCategory: return "noSuitableRouteForCategory"
+        case .routeConfigurationChange: return "routeConfigurationChange"
+        default: return "unrecognized"
+        }
+    }
+    #endif
     func play() {
         guard !failedVideo else { return }
         wantsPlaying = true; paused = false

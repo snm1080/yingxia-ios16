@@ -83,6 +83,11 @@ public class KSMEPlayer: NSObject {
     /// Route system transport controls through the application playback state machine.
     public var playbackCommand: ((Bool) -> Void)?
     public var seekCommand: ((Double) -> Void)?
+    /// The host app mirrors the audio-route handling in `audioRouteChange`
+    /// into its own diagnostics channel through this hook: KSLog never
+    /// reaches the app's log export, so without it a route change leaves no
+    /// trace there at all.
+    public var audioRouteDiagnostic: ((String) -> Void)?
     /// The app may supply a composited subtitle layer while retaining this playback delegate.
     public weak var applicationPictureInPictureController: AVPictureInPictureController?
     public private(set) var isReadyToPlay = false
@@ -204,7 +209,10 @@ private extension KSMEPlayer {
     #if !os(macOS)
     @objc private func audioRouteChange(notification: Notification) {
         KSLog("[audio] audioRouteChange")
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
         guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else {
+            audioRouteDiagnostic?("event=player-route-change reason=missing state=\(playbackState) load=\(loadState) outputs=\(outputs) decision=ignored")
             return
         }
 //        let routeChangeReason = AVAudioSession.RouteChangeReason(rawValue: reason)
@@ -224,10 +232,52 @@ private extension KSMEPlayer {
         // Restart the output the same way play()/enterForeground() already do:
         // AudioEnginePlayer.play() starts the engine only when it is not running,
         // so this is a no-op for route changes that did not stop it.
-        if playbackState == .playing {
+        //
+        // Build 67: the restart used to require .playing exactly, but a route
+        // change can land in a transient state that still means "keep playing":
+        // buffering keeps .playing (the buffer state lives in loadState), and a
+        // seek parks the outputs under .seeking until it resolves back to play
+        // or pause. Restart for both. This still never resumes a paused player:
+        // .paused (the user's pause, the system's pause on unplug, a failed
+        // source), .idle, .finished and .stopped all skip, exactly as build 6
+        // required — and the restart only starts the output device, it never
+        // touches playbackState, so a seek that resolves to pause re-parks the
+        // outputs through playOrPause as before (a stopped audio clock renders
+        // silence, never sound).
+        let restart = playbackState == .playing || playbackState == .seeking
+        if restart {
             KSOptions.activateAudioSession()
             audioOutput.play()
         }
+        audioRouteDiagnostic?("event=player-route-change reason=\(Self.routeChangeReasonName(reason))(\(reason)) state=\(playbackState) load=\(loadState) outputs=\(outputs) decision=\(restart ? "restart" : "skip") engineRunning=\(Self.audioEngineRunning(audioOutput))")
+        if restart {
+            // prepare() defers the engine start to the main queue when the
+            // route change also changed the channel count, so the reading
+            // above can precede the actual start; sample once more after it
+            // lands, so the record answers whether audio is rendering now.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self else { return }
+                self.audioRouteDiagnostic?("event=player-route-change-settled state=\(self.playbackState) engineRunning=\(Self.audioEngineRunning(self.audioOutput))")
+            }
+        }
+    }
+
+    private static func routeChangeReasonName(_ raw: UInt) -> String {
+        switch AVAudioSession.RouteChangeReason(rawValue: raw) {
+        case .unknown: return "unknown"
+        case .newDeviceAvailable: return "newDeviceAvailable"
+        case .oldDeviceUnavailable: return "oldDeviceUnavailable"
+        case .categoryChange: return "categoryChange"
+        case .override: return "override"
+        case .wakeFromSleep: return "wakeFromSleep"
+        case .noSuitableRouteForCategory: return "noSuitableRouteForCategory"
+        case .routeConfigurationChange: return "routeConfigurationChange"
+        default: return "unrecognized"
+        }
+    }
+
+    private static func audioEngineRunning(_ output: AudioOutput) -> String {
+        (output as? AudioEnginePlayer)?.engine.isRunning.description ?? "na"
     }
     #endif
 }
