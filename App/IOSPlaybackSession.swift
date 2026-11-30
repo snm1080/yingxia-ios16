@@ -124,6 +124,37 @@ import TVCore
     /// the fire path and by `stop()`'s banking. Nil for live plays and
     /// catalogue episodes, whose rescue state stays per-intent.
     @PerceptionIgnored private var liveReresolveTargetKey: String?
+    /// Build 68: the play's address is a worker /live route in live
+    /// form — it names no programme window, or the window it names
+    /// ends at the current moment (the programme still airing, or
+    /// just ended within `liveWindowEndTolerance`). Such a play is
+    /// a live play wearing an episode's clothes: the site-form
+    /// (episode-entry) open of a live channel reaches the session
+    /// with no live marker, so `isLive` stays false and every
+    /// recovery resumed it inside the window — Sam's "直播中断恢复
+    /// 会跳到回放". Set by `begin(_:)` beside the `isLive`
+    /// determination; the rescue paths consult it together with
+    /// the death-time edge test (`rescueAsLive`). The session's
+    /// live marker itself is unchanged, so timeline, history and
+    /// skip behaviour for these plays are untouched.
+    @PerceptionIgnored private var liveEdgeForm = false
+    /// The live form with no window at all (the detail page's 直播
+    /// episode): such a play has nothing to resume into, so
+    /// `begin(_:)` drops the incoming resume outright and the play
+    /// is no replay-ledger target.
+    @PerceptionIgnored private var liveFormNoWindow = false
+    /// The resume this intent opened with, after `begin(_:)`'s
+    /// ledger inheritance — the base a first death is measured
+    /// against when no recovery is outstanding yet in this intent
+    /// (build 68; the poison-spot cycle crosses intents, so the
+    /// instant-death judgement cannot live only in
+    /// `liveReresolveRecoveryBase`).
+    @PerceptionIgnored private var liveReresolveIntentResume: Double?
+    /// Build 68: the poison-spot state for the current target,
+    /// mirroring the ledger entry (see `ReplayRescueLedgerEntry`).
+    @PerceptionIgnored private var liveReresolveSkipSpot: Double = 0
+    @PerceptionIgnored private var liveReresolveSpotDeaths: Int = 0
+    @PerceptionIgnored private var liveReresolveSkipOffset: Double = 0
     private static let liveReresolveSpendCap = 6
     private static let liveReresolveReArmSeconds: Double = 30
     /// A replay recovery that presented less than this before dying
@@ -131,6 +162,21 @@ import TVCore
     /// an immediate same-budget retry instead of counting as a
     /// recovery (build 66; see `beginLiveAutoReresolve`).
     private static let liveReresolveInstantDeathSeconds: Double = 10
+    /// A window ending this close to now still counts as the
+    /// current programme for the live-form determination (build 68).
+    private static let liveWindowEndTolerance: TimeInterval = 120
+    /// A death this close to the end of the timeline counts as
+    /// dying at the live edge (build 68).
+    private static let liveEdgeToleranceSeconds: Double = 60
+    /// Poison-spot skips (build 68): the first step past a spot
+    /// that killed two recoveries in a row, doubling per repeat,
+    /// capped — content loss stays in seconds, never a blunt
+    /// minute (Sam rejected a flat 60 s skip).
+    private static let liveSkipFirstStep: Double = 10
+    private static let liveSkipMaxStep: Double = 40
+    /// A death within this distance of the tracked spot (or of
+    /// where the last skip landed) counts as the same spot.
+    private static let liveSpotTolerance: Double = 5
     /// The last time each port's by-port owner lookup came back empty.
     /// `prepare(_:)` runs for the player and again for the queued next
     /// episode, and a port with no live owner has none for any of them;
@@ -180,6 +226,16 @@ import TVCore
         var spends: Int
         var lastGoodPosition: Double
         var updatedAt: Date
+        /// Build 68: the poison-spot state for this target — the
+        /// position whose segment would not play, how many instant
+        /// deaths it has caused, and the forward offset the last
+        /// skip applied from it (see `noteInstantDeath`). Held in
+        /// the ledger like the spends, because the death → recovery
+        /// → death cycle crosses play intents exactly as the spends
+        /// do. Zero/zero/zero while no spot is tracked.
+        var skipSpot: Double = 0
+        var spotDeaths: Int = 0
+        var skipOffset: Double = 0
     }
     private static var replayRescueLedger: [String: ReplayRescueLedgerEntry] = [:]
     private static let replayRescueLedgerLifetime: TimeInterval = 24 * 60 * 60
@@ -198,15 +254,34 @@ import TVCore
     /// Banks a target's rescue state. The position only ever moves
     /// forward — a later, shorter play (an instant death reported
     /// from wherever it collapsed to) must not drag the resume point
-    /// back toward the window start.
-    private static func recordReplayRescue(key: String, spends: Int, lastGoodPosition: Double) {
+    /// back toward the window start. The skip state is banked as
+    /// given: the session's fields mirror the entry (loaded by
+    /// `begin(_:)`, mutated by the rescue), so writing them back is
+    /// a faithful copy, not a merge.
+    private static func recordReplayRescue(key: String, spends: Int, lastGoodPosition: Double,
+                                           skipSpot: Double = 0, spotDeaths: Int = 0, skipOffset: Double = 0) {
         let now = Date()
         replayRescueLedger = replayRescueLedger.filter { now.timeIntervalSince($0.value.updatedAt) < replayRescueLedgerLifetime }
         let previous = replayRescueLedger[key]
         replayRescueLedger[key] = ReplayRescueLedgerEntry(
             spends: spends,
             lastGoodPosition: max(previous?.lastGoodPosition ?? 0, lastGoodPosition),
-            updatedAt: now)
+            updatedAt: now,
+            skipSpot: skipSpot, spotDeaths: spotDeaths, skipOffset: skipOffset)
+    }
+    /// The programme window a worker-route address carries, if any:
+    /// catchup addresses name it in the query (`playbacktime` /
+    /// `endtime`, epoch seconds — the spider's episode addresses
+    /// and the guide's catchup templates both use that pair). A
+    /// live-form address carries neither.
+    private static func routeWindow(_ url: URL) -> (hasWindow: Bool, end: Date?) {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return (false, nil) }
+        func epoch(_ name: String) -> Double? {
+            items.first(where: { $0.name == name })?.value.flatMap(Double.init)
+        }
+        let start = epoch("playbacktime"), end = epoch("endtime")
+        guard start != nil || end != nil else { return (false, nil) }
+        return (true, end.map { Date(timeIntervalSince1970: $0) })
     }
     var onPlaybackEnded: (() -> Void)?
     var onUnplayableFile: (() -> String?)?
@@ -461,6 +536,9 @@ import TVCore
         if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil; siteRecoveryInFlight = false }
         liveReresolveUsed = false
         liveReresolveSpends = 0; liveReresolveRecoveryBase = nil
+        liveReresolveIntentResume = nil
+        liveReresolveSkipSpot = 0; liveReresolveSpotDeaths = 0; liveReresolveSkipOffset = 0
+        liveEdgeForm = false; liveFormNoWindow = false
         if (Self.episodeKey(channel) ?? channel.id) != decoderBadSpotsEpisode {
             decoderBadSpots.removeAll(); decoderBadSpotsEpisode = Self.episodeKey(channel) ?? channel.id
         }
@@ -477,6 +555,20 @@ import TVCore
         savedDownload = channel.url.scheme == DownloadLibrary.scheme
         isLive = channel.playback?.isLive == true || MediaAddress.streamingSchemes.contains(channel.url.scheme?.lowercased() ?? "")
             || LiveCatalog.isRoom(channel.url) || channel.group == L10n.text("Bilibili Live") || MediaDanmakuRegistry.descriptor(for: channel.url)?.live != nil
+        // Build 68: the live-form determination, made here beside
+        // the live marker (see `liveEdgeForm`). A worker /live
+        // route whose address names no window is the route's live
+        // form; a window ending at the current moment is the
+        // programme still airing. The no-window form also drops
+        // the incoming resume: a live channel opens at its edge,
+        // never at a stored position.
+        if !isLive, Self.isWorkerLiveRoute(channel.url) {
+            let window = Self.routeWindow(channel.url)
+            liveFormNoWindow = !window.hasWindow
+            liveEdgeForm = liveFormNoWindow
+                || (window.end.map { $0 >= Date().addingTimeInterval(-Self.liveWindowEndTolerance) } ?? false)
+            if liveFormNoWindow { pendingResume = nil }
+        }
         // Build 66: a replay target's rescue ledger lives outside
         // the intent (see `replayRescueLedger`), so this new intent
         // inherits what earlier intents for the same programme
@@ -486,15 +578,35 @@ import TVCore
         // it reaches further. An intent whose inherited count
         // already meets the cap is born spent: its deaths surface
         // the error rather than firing the remedy once more.
-        liveReresolveTargetKey = !isLive ? Self.replayRescueKey(channel) : nil
+        //
+        // Build 68 bounds that: an exhausted target is RELEASED
+        // here, at the next intent, instead of staying exhausted
+        // forever. Build 66's ledger pinned the position the
+        // budget died at — which was the poison spot itself — so
+        // a manual re-entry was dragged back to the bad spot by
+        // the inheritance before the user could do anything (Sam:
+        // "播放失败，手动点也不行"). The entry is dropped whole:
+        // this intent starts clean, with only the channel's own
+        // history resume, and banks a fresh entry only from what
+        // it actually plays. The rescue never blocks the manual
+        // path.
+        liveReresolveTargetKey = !isLive && !liveFormNoWindow ? Self.replayRescueKey(channel) : nil
         if let targetKey = liveReresolveTargetKey, let entry = Self.replayRescueLedger[targetKey] {
-            liveReresolveSpends = entry.spends
-            if entry.spends >= Self.liveReresolveSpendCap { liveReresolveUsed = true }
-            if entry.lastGoodPosition > 5, entry.lastGoodPosition > (pendingResume ?? 0) {
-                pendingResume = entry.lastGoodPosition
+            if entry.spends >= Self.liveReresolveSpendCap {
+                Self.replayRescueLedger[targetKey] = nil
+                Diagnostics.shared.record(.info, "player", "auto re-resolve released target spends=\(entry.spends)/\(Self.liveReresolveSpendCap)")
+            } else {
+                liveReresolveSpends = entry.spends
+                liveReresolveSkipSpot = entry.skipSpot
+                liveReresolveSpotDeaths = entry.spotDeaths
+                liveReresolveSkipOffset = entry.skipOffset
+                if entry.lastGoodPosition > 5, entry.lastGoodPosition > (pendingResume ?? 0) {
+                    pendingResume = entry.lastGoodPosition
+                }
+                Diagnostics.shared.record(.info, "player", "auto re-resolve inherited spends=\(entry.spends)/\(Self.liveReresolveSpendCap) resume=\(pendingResume ?? 0)")
             }
-            Diagnostics.shared.record(.info, "player", "auto re-resolve inherited spends=\(entry.spends)/\(Self.liveReresolveSpendCap) resume=\(pendingResume ?? 0)")
         }
+        liveReresolveIntentResume = liveReresolveTargetKey != nil ? pendingResume : nil
         let source = channel.historyContext?.sourceKey
         if !DanmakuSource.has(channel.url), source != Bilibili.siteKey, source != CloudFiles.sourceKey { catalogDanmaku.startAutomatic(channel.historyContext) }
         ErrorReports.shared.playing(live: isLive, format: channel.playback?.format.isEmpty == false ? channel.playback!.format : channel.url.pathExtension,
@@ -743,6 +855,53 @@ import TVCore
         steps = ["正在重新解析播放地址"]
         return true
     }
+    /// Build 68: the death-time half of the live-form judgement —
+    /// the play died at the live edge. A timeline-less play has
+    /// nothing to resume into and counts as at the edge; a windowed
+    /// play counts when its playhead died within
+    /// `liveEdgeToleranceSeconds` of the timeline's end (a viewer
+    /// who had seeked or paused back into the window fails this,
+    /// and keeps the replay rescue).
+    private var atLiveEdge: Bool {
+        duration <= 0 || duration - position <= Self.liveEdgeToleranceSeconds
+    }
+    /// Build 68: this death is rescued as a live death — either the
+    /// session's own live marker says so, or the play is a live-form
+    /// route (see `liveEdgeForm`) that died at its edge. A live
+    /// rescue re-resolves the live address and rejoins the edge,
+    /// with no window resume.
+    private var rescueAsLive: Bool { isLive || (liveEdgeForm && atLiveEdge) }
+    /// Build 68: registers an instant death at `deathSpot` — the
+    /// position a recovery (or an inheriting intent) resumed from
+    /// and died at within `liveReresolveInstantDeathSeconds` — and
+    /// returns where the next recovery should resume instead, or
+    /// nil while the spot has only killed once. Build 66's export
+    /// shows why: a catchup window can carry a segment that will
+    /// not play (terminal `other:1`, picture=false, at one fixed
+    /// playhead position), and re-resolving the window returns the
+    /// same playlist, so every recovery resumed onto the same spot
+    /// and died there until the budget burned. From the second
+    /// death at a spot, the resume steps past it — 10 s first,
+    /// doubling per repeat, capped at 40 s — so the content lost
+    /// is seconds, not a blunt minute. The state lives in the
+    /// session's mirror of the ledger entry and is banked by the
+    /// fire below and by `stop()`.
+    private func noteInstantDeath(at deathSpot: Double) -> Double? {
+        let landed = liveReresolveSkipSpot + liveReresolveSkipOffset
+        if liveReresolveSkipSpot > 0, abs(deathSpot - landed) <= Self.liveSpotTolerance {
+            liveReresolveSpotDeaths += 1
+        } else {
+            liveReresolveSkipSpot = deathSpot
+            liveReresolveSkipOffset = 0
+            liveReresolveSpotDeaths = 1
+        }
+        guard liveReresolveSpotDeaths >= 2 else { return nil }
+        liveReresolveSkipOffset = liveReresolveSkipOffset == 0
+            ? Self.liveSkipFirstStep : min(liveReresolveSkipOffset * 2, Self.liveSkipMaxStep)
+        let target = liveReresolveSkipSpot + liveReresolveSkipOffset
+        Diagnostics.shared.record(.info, "player", "auto re-resolve skip from=\(liveReresolveSkipSpot) to=\(target) step=\(liveReresolveSkipOffset)")
+        return target
+    }
     /// A live stream that presented picture and then died for good. The
     /// failure chain reaches here only after the session's own recovery
     /// spent itself re-opening the address in hand — which is precisely
@@ -796,17 +955,43 @@ import TVCore
         // assignment — and resumes from the last good position, not
         // from wherever the stillborn play reported. Live keeps
         // build 65's rule unchanged.
+        // Build 68: judged once, at the death, before anything is
+        // rebuilt — a live-form play that died at its edge is
+        // rescued as live (see `rescueAsLive`), and the poison-spot
+        // bookkeeping below only concerns replay deaths.
+        let asLive = rescueAsLive
         var resumeOverride: Double?
+        // Build 68: the poison spot. A death within the instant-
+        // death window of the position a recovery resumed from —
+        // or, in an intent that has not recovered yet, of the
+        // resume it inherited — is registered against the target's
+        // tracked spot; from the spot's second death the resume
+        // steps past it (see `noteInstantDeath`). Judged here,
+        // before the re-arm below, so the same pass's fire spends
+        // the next count with the stepped resume.
+        if !asLive, liveReresolveTargetKey != nil {
+            var deathSpot: Double?
+            if let base = liveReresolveRecoveryBase, position - base < Self.liveReresolveInstantDeathSeconds {
+                deathSpot = base
+            } else if liveReresolveRecoveryBase == nil, let start = liveReresolveIntentResume,
+                      liveReresolveSpends > 0, position - start < Self.liveReresolveInstantDeathSeconds {
+                deathSpot = start
+            }
+            if let deathSpot { resumeOverride = noteInstantDeath(at: deathSpot) }
+        }
         if liveReresolveUsed, let base = liveReresolveRecoveryBase {
             let played = position - base
-            if !isLive, played < Self.liveReresolveInstantDeathSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
+            if !asLive, played < Self.liveReresolveInstantDeathSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
                 liveReresolveUsed = false
                 liveReresolveRecoveryBase = nil
-                resumeOverride = max(position, base)
+                if resumeOverride == nil { resumeOverride = max(position, base) }
                 Diagnostics.shared.record(.info, "player", "auto re-resolve instant death played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
             } else if played >= Self.liveReresolveReArmSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
                 liveReresolveUsed = false
                 liveReresolveRecoveryBase = nil
+                // A recovery that played this long got past
+                // wherever it landed: any tracked spot is retired.
+                liveReresolveSkipSpot = 0; liveReresolveSpotDeaths = 0; liveReresolveSkipOffset = 0
                 Diagnostics.shared.record(.info, "player", "auto re-resolve re-armed played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
             }
         }
@@ -820,7 +1005,7 @@ import TVCore
         preparationStarted = Date()
         error = nil; loading = true; buffering = false
         steps = ["正在重新连接直播"]
-        if isLive {
+        if asLive {
             Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=live channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url)) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
         } else {
             Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=replay channel=\(current.name) target=\(current.url.absoluteString) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
@@ -828,15 +1013,19 @@ import TVCore
         // Build 66: bank the spend in the target's out-of-intent
         // ledger as it is made, together with the position it
         // resumes from, so a later intent for the same programme
-        // inherits both (see `replayRescueLedger`).
-        if !isLive, let key = liveReresolveTargetKey ?? Self.replayRescueKey(current) {
-            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: resumeAt)
+        // inherits both (see `replayRescueLedger`). Build 68: a
+        // rescue judged live banks nothing — it is not a replay
+        // spend, and its edge landing must not move the target's
+        // resume point.
+        if !asLive, let key = liveReresolveTargetKey ?? Self.replayRescueKey(current) {
+            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: resumeAt,
+                                    skipSpot: liveReresolveSkipSpot, spotDeaths: liveReresolveSpotDeaths, skipOffset: liveReresolveSkipOffset)
         }
         recovery = Task { [weak self] in
             guard let self else { return }
             do {
                 let next: Channel
-                if self.isLive, let entry = Self.liveSourceEntry(for: current) {
+                if asLive, let entry = Self.liveSourceEntry(for: current) {
                     let http = HTTPClient()
                     _ = await EmbeddedNodeHost.shared.bundleBase(addedAddress: URL(string: entry.identity) ?? current.url, http: http)
                     let listed = try await http.channels(entry.source)
@@ -859,7 +1048,7 @@ import TVCore
                 self.currentPrepared = prepared; self.playing = next; self.sourceChannel = next
                 // A replay resumes inside its window where it died; a
                 // live play simply rejoins the live edge.
-                self.pendingResume = (!self.isLive && resumeAt > 5) ? resumeAt : nil
+                self.pendingResume = (!asLive && resumeAt > 5) ? resumeAt : nil
                 self.keepPausedAfterRestore = wasPaused
                 self.recovery = nil
                 self.open(prepared, channel: next)
@@ -867,9 +1056,9 @@ import TVCore
                 // 65's re-arm: the point this recovered play actually
                 // starts from — the resume it will restore to inside
                 // the replay window, the live edge for a live play.
-                self.liveReresolveRecoveryBase = self.isLive ? 0 : (self.pendingResume ?? 0)
+                self.liveReresolveRecoveryBase = asLive ? 0 : (self.pendingResume ?? 0)
                 self.startSampler(generation: active)
-                if self.isLive {
+                if asLive {
                     Diagnostics.shared.record(.info, "player", "auto re-resolve recovered mode=live addr=\(PlaybackFailureDiagnostics.address(next.url))")
                 } else {
                     Diagnostics.shared.record(.info, "player", "auto re-resolve recovered mode=replay target=\(next.url.absoluteString) resume=\(resumeAt)")
@@ -1205,7 +1394,8 @@ import TVCore
         // passes through stop(), the restarts included, and clearing
         // it here would re-create the reset build 66 exists to end.
         if let key = liveReresolveTargetKey, position > 0 {
-            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: position)
+            Self.recordReplayRescue(key: key, spends: liveReresolveSpends, lastGoodPosition: position,
+                                    skipSpot: liveReresolveSkipSpot, spotDeaths: liveReresolveSpotDeaths, skipOffset: liveReresolveSkipOffset)
         }
         updateRuntimePlaybackPins([])
         needsVideoCacheActivation = false
@@ -1311,6 +1501,11 @@ import TVCore
         recoveryAttempts += 1; lastRecovery = Date()
         Diagnostics.shared.record(.info, "player.recovery", "event=begin reuseInput=\(reusePrepared) attempt=\(recoveryAttempts) \(engine.failureDiagnostic)")
         let savedPosition = (pendingResume ?? position) + skipForward, savedTimeline = engine.timelineRevision
+        // Build 68: judged at the death, like the auto re-resolve —
+        // a live-form play that died at its edge reopens at the
+        // edge, not at the position the death interrupted (the
+        // reopened resume=10–15 s landings in the build-65 export).
+        let asLive = rescueAsLive
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
         preparationStarted = Date()
@@ -1336,7 +1531,7 @@ import TVCore
                 self.engine.shutdown()
                 if !reusePrepared, let previous = self.currentPrepared { Self.release(source, previous) }
                 self.currentPrepared = prepared; self.playing = channel
-                self.pendingResume = self.isLive ? nil : resume; self.keepPausedAfterRestore = wasPaused
+                self.pendingResume = asLive ? nil : resume; self.keepPausedAfterRestore = wasPaused
                 self.recovery = nil
                 self.open(prepared, channel: channel, selections: selections)
                 self.startSampler(generation: active)
