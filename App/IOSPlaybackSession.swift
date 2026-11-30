@@ -387,13 +387,21 @@ import TVCore
         // session's own facts (build 64; see `liveRouteArmed`): a worker
         // /live route behind a channel with no catalogue episode is a
         // live source's channel, from whichever entry point opened it.
-        // The registry is no longer consulted here — it keyed on the
-        // channel's name, which a guide play rewrites before the session
-        // sees the channel, and its miss disarmed the remedy silently.
+        // The registry is no longer consulted here: builds 62/63 armed
+        // from `LiveBundleSources.entry(for:)`, whose keys both embed
+        // the listed channel's name and address — and a guide catchup
+        // play rewrites both before the session sees the channel (the
+        // name gains " · 节目标题", the address gains the programme
+        // window), so a replay could never arm, while a live play,
+        // which keeps name and address intact, armed and fired (the
+        // 13:23 recovery in Sam's build-63 export, against the 12:46
+        // and 12:53 catchup deaths that got nothing). Coverage followed
+        // the session's live marker; it is decided here instead, for
+        // live and replay alike.
         liveRouteArmed = channel.historyContext == nil
-            && (Self.isWorkerLiveRoute(channel.url) || Self.isWorkerLiveRoute(prepared.backingURL))
+            && (Self.isWorkerLiveRoute(channel.url) || (prepared.backingURL.map(Self.isWorkerLiveRoute) ?? false))
         if liveRouteArmed {
-            Diagnostics.shared.record(.info, "player", "live auto-reresolve armed addr=\(PlaybackFailureDiagnostics.address(prepared.backingURL))")
+            Diagnostics.shared.record(.info, "player", "live auto-reresolve armed mode=\(isLive ? "live" : "replay") addr=\(PlaybackFailureDiagnostics.address(prepared.backingURL ?? channel.url))")
         }
         error = nil; loading = true; showsPicture = false; buffering = false
         remoteSkip.begin(channel: channel, isLive: isLive)
@@ -625,36 +633,46 @@ import TVCore
     /// grace its last resolve bought ran out (~120 s). Resolve the
     /// channel afresh and open what it names now. Once per playback; a
     /// later death goes to the error page as before. Not gated on the
-    /// failure's shape — decoder-class and input-class terminals alike —
-    /// nor on the session's live flag: the arming was decided at open
-    /// from the session's own facts (`liveRouteArmed`), because the
-    /// registry consultation builds 62/63 armed from missed exactly the
-    /// entry/guide opens (a guide play renames its channel before the
-    /// session sees it, and the registry keys on the name).
+    /// failure's shape — decoder-class and input-class terminals alike.
+    /// The arming was decided at open from the session's own facts
+    /// (`liveRouteArmed`); builds 62/63 armed from a registry lookup the
+    /// guide's catchup plays could never hit (see `open`), which left
+    /// every replay death — Sam's 12:46 and 12:53 sessions — without
+    /// the remedy a live play got at 13:23 in the same export.
     ///
-    /// Two ways to a fresh address, in order: when the listing that
-    /// recorded this channel can be found again (the registry, retried
-    /// under the channel's un-renamed name), wake its bundle and fetch
-    /// the playlist again — the fresh listing also heals a moved worker.
-    /// Otherwise re-prepare the channel itself: preparation relocates a
-    /// loopback address onto the port its worker listens on now and
-    /// re-asks the route, which is what the error page's Try Again
-    /// amounts to for a channel with no catalogue behind it.
+    /// The remedy follows the session's live marker. A live play is
+    /// re-resolved through its source's fresh listing when the listing
+    /// can be found again (the registry, retried under the channel's
+    /// un-renamed name) — the fresh listing also heals a moved worker —
+    /// and falls back to re-preparing the channel itself. A replay
+    /// (catchup) play is NEVER resolved through the listing: the listed
+    /// channel is the live address, and handing it over would silently
+    /// turn the replay into a live play. Instead the playing channel
+    /// itself is re-prepared — its address is the source's catchup
+    /// address, programme window included (`LiveGuide.catchupURL`
+    /// built it from the programme's start and end), so preparation
+    /// re-issues the original replay request against the same window,
+    /// and playback resumes at the position the death interrupted.
     private func beginLiveAutoReresolve(_ failure: Error) -> Bool {
         guard engine.hasPresentedPicture, !liveReresolveUsed, liveRouteArmed,
               let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
+        let resumeAt = position
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
         preparationStarted = Date()
         error = nil; loading = true; buffering = false
         steps = ["正在重新连接直播"]
-        Diagnostics.shared.record(.info, "player", "auto re-resolve fired channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url))")
+        if isLive {
+            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=live channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url))")
+        } else {
+            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=replay channel=\(current.name) target=\(current.url.absoluteString)")
+        }
         recovery = Task { [weak self] in
             guard let self else { return }
             do {
                 let next: Channel
-                if let entry = Self.liveSourceEntry(for: current) {
+                if self.isLive, let entry = Self.liveSourceEntry(for: current) {
                     let http = HTTPClient()
                     _ = await EmbeddedNodeHost.shared.bundleBase(addedAddress: URL(string: entry.identity) ?? current.url, http: http)
                     let listed = try await http.channels(entry.source)
@@ -675,11 +693,18 @@ import TVCore
                 self.engine.shutdown()
                 if let previous = self.currentPrepared { Self.release(current, previous) }
                 self.currentPrepared = prepared; self.playing = next; self.sourceChannel = next
-                self.pendingResume = nil; self.keepPausedAfterRestore = wasPaused
+                // A replay resumes inside its window where it died; a
+                // live play simply rejoins the live edge.
+                self.pendingResume = (!self.isLive && resumeAt > 5) ? resumeAt : nil
+                self.keepPausedAfterRestore = wasPaused
                 self.recovery = nil
                 self.open(prepared, channel: next)
                 self.startSampler(generation: active)
-                Diagnostics.shared.record(.info, "player", "auto re-resolve recovered addr=\(PlaybackFailureDiagnostics.address(next.url))")
+                if self.isLive {
+                    Diagnostics.shared.record(.info, "player", "auto re-resolve recovered mode=live addr=\(PlaybackFailureDiagnostics.address(next.url))")
+                } else {
+                    Diagnostics.shared.record(.info, "player", "auto re-resolve recovered mode=replay target=\(next.url.absoluteString) resume=\(resumeAt)")
+                }
             } catch {
                 guard self.generation == active, !Task.isCancelled else { return }
                 Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: \(error.localizedDescription)")
@@ -689,13 +714,13 @@ import TVCore
         }
         return true
     }
-    /// The registry entry behind a channel being re-resolved, retried
-    /// under the channel's base name when the exact lookup misses: a
-    /// guide play renames its channel to "台名 · 节目标题", and both of
-    /// the registry's keys embed the name, so the renamed channel can
-    /// only be found through the channel it was renamed from. The URL
-    /// survives the rename (a catchup address is the channel's own
-    /// address plus its window), so the retry keeps it.
+    /// The registry entry behind a live channel being re-resolved,
+    /// retried under the channel's base name when the exact lookup
+    /// misses: both of the registry's keys embed the name, so a channel
+    /// that reached the session under a decorated name ("台名 · …") can
+    /// only be found through the channel it was decorated from. Live
+    /// plays only — a replay never consults the listing (see
+    /// `beginLiveAutoReresolve`).
     private static func liveSourceEntry(for channel: Channel) -> LiveBundleSources.Entry? {
         if let entry = LiveBundleSources.entry(for: channel) { return entry }
         guard let cut = channel.name.range(of: " · ") else { return nil }
@@ -703,10 +728,10 @@ import TVCore
                            logo: channel.logo, tvgId: channel.tvgId, headers: channel.headers)
         return LiveBundleSources.entry(for: base)
     }
-    /// The channel a fresh listing offers for the one that died: exact
-    /// name first, then the base name a guide play renamed away from,
-    /// then — the rename-proof identity — the same route path in the
-    /// same group (a catchup address keeps its channel's path).
+    /// The channel a fresh listing offers for the live one that died:
+    /// exact name first, then the base name a decorated open renamed
+    /// away from, then — the rename-proof identity — the same route
+    /// path in the same group.
     private static func matchListedChannel(_ listed: [Channel], for current: Channel) -> Channel? {
         let baseName = current.name.range(of: " · ").map { String(current.name[..<$0.lowerBound]) } ?? current.name
         return listed.first(where: { $0.name == current.name && $0.group == current.group
