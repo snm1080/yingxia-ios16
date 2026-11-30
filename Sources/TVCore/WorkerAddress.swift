@@ -206,8 +206,7 @@ public enum WorkerAddress {
         }
         guard let identity = identity(for: token) else { return nil }
         #if os(iOS) || os(tvOS)
-        if let cached {
-            var probe = URLComponents(url: cached.base, resolvingAgainstBaseURL: false)
+        if let cached, var probe = URLComponents(url: cached.base, resolvingAgainstBaseURL: false) {
             probe.percentEncodedPath = probePath.isEmpty ? "/" : probePath
             probe.percentEncodedQuery = probeQuery
             if let probeURL = probe.url, let moved = await EmbeddedNodeHost.shared.relocate(probeURL),
