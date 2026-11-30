@@ -293,6 +293,89 @@ public actor EmbeddedNodeHost {
         return response?["applied"] == .bool(true)
     }
 
+    /// Terminates the pool worker for one bundle so the next request starts
+    /// it fresh on its persisted profile. The pool has no other verb for
+    /// this: eviction is idle-driven, and a worker serving a broken play is
+    /// never idle soon enough. The bundle/profile pair sent here is the one
+    /// `callBody` derives for the bundle's own traffic, so the verb names
+    /// exactly the worker that traffic uses. True when a live worker was
+    /// actually retired.
+    public func restartWorker(bundleURL: URL, origin: URL, http: HTTPClient) async -> Bool {
+        guard Self.available,
+              let body = try? await callBody(bundleURL: bundleURL, origin: origin, params: [:], operationID: nil, http: http),
+              let input = try? JSONDecoder().decode([String: JSONValue].self, from: body),
+              let bundle = input["bundle"]?.string, let profile = input["profile"]?.string,
+              let control = try? await start(),
+              let verb = try? JSONEncoder().encode(["restartWorker": JSONValue.object(["bundle": .string(bundle), "profile": .string(profile)])]) else { return false }
+        let answer: Data
+        do { answer = try await send(verb, to: control) }
+        catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+            guard let fresh = try? await relisten(after: control), let data = try? await send(verb, to: fresh) else { return false }
+            answer = data
+        } catch { return false }
+        let response = try? JSONDecoder().decode([String: JSONValue].self, from: answer)
+        return response?["applied"] == .bool(true)
+    }
+
+    /// Removes one spider's persisted state from a bundle profile's
+    /// databases, for a play failure that points at poisoned state: the
+    /// spider resolves an address that answers no bytes, and a fresh
+    /// worker on the same profile fails identically, so what the spider
+    /// stored — and never refreshes — is the prime suspect. Only keys
+    /// whose names carry one of the spider's own tokens are removed (the
+    /// bundle's other spiders share these files), each changed file is
+    /// first copied to a `.bak` sibling, and if the matched keys would
+    /// take more than half a file, attribution is judged unsafe and the
+    /// file is left untouched. Returns the removed key names,
+    /// file-prefixed. Pure file work: no worker is woken, and the caller
+    /// restarts the worker first so nothing can write the old state back
+    /// over the cleanup.
+    public func invalidateSpiderState(bundleURL: URL, origin: URL, tokens: [String]) async -> [String] {
+        guard Self.available else { return [] }
+        let key = LocalSourceLibrary.profileIdentity(at: bundleURL) ?? PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
+        let profile = Self.storageRoot.appendingPathComponent("Profiles/" + key, isDirectory: true)
+        let wanted = Set(tokens.map { $0.lowercased() }.filter { $0.count >= 3 })
+        guard !wanted.isEmpty else {
+            Diagnostics.shared.record(.warning, "player", "site-state invalidation skipped: no usable token")
+            return []
+        }
+        let files = ((try? FileManager.default.contentsOfDirectory(at: profile, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasSuffix(".db.json") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !files.isEmpty else {
+            Diagnostics.shared.record(.warning, "player", "site-state invalidation found no db file in profile \(key.prefix(8))")
+            return []
+        }
+        var removed: [String] = []
+        for file in files {
+            guard let data = try? Data(contentsOf: file),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let matched = object.keys.filter { name in wanted.contains { name.lowercased().contains($0) } }
+            guard !matched.isEmpty else { continue }
+            guard matched.count * 2 <= object.count else {
+                Diagnostics.shared.record(.warning, "player", "site-state invalidation skipped \(file.lastPathComponent): \(matched.count) of \(object.count) keys matched — attribution unsafe")
+                continue
+            }
+            let backup = file.appendingPathExtension("bak")
+            do {
+                try? FileManager.default.removeItem(at: backup)
+                try FileManager.default.copyItem(at: file, to: backup)
+                var next = object
+                for name in matched { next[name] = nil }
+                let rewritten = try JSONSerialization.data(withJSONObject: next, options: [.sortedKeys])
+                try rewritten.write(to: file, options: .atomic)
+                removed += matched.sorted().map { "\(file.lastPathComponent): \($0)" }
+                Diagnostics.shared.record(.info, "player", "site-state invalidated \(file.lastPathComponent) keys=\(matched.sorted().joined(separator: ",")) backup=\(backup.lastPathComponent)")
+            } catch {
+                Diagnostics.shared.record(.warning, "player", "site-state invalidation failed for \(file.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if removed.isEmpty {
+            Diagnostics.shared.record(.warning, "player", "site-state invalidation matched no keys tokens=\(wanted.sorted().joined(separator: ","))")
+        }
+        return removed
+    }
+
     private func send(_ body: Data, to control: Control, timeout: TimeInterval = 150, controlOnly: Bool = false) async throws -> Data {
         guard let port = control.port, let token = control.token else {
             throw TVError.unsupported(control.error ?? L10n.text("The CatPawOpen runtime stopped. Quit and reopen the app to use these sources."))

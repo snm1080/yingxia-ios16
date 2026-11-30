@@ -1419,6 +1419,42 @@ import TVCore
         return true
     }
 
+    /// The session's remedy for a site-form play that fails before any
+    /// picture while its address — one of the bundle's own /live routes —
+    /// answers no bytes, deterministically across app restarts: the
+    /// spider persisted state it never refreshes, and every fresh worker
+    /// reads the same profile and fails the same way. Restart the worker
+    /// first (so nothing can write the state back over the cleanup), then
+    /// clear the keys attributable to this spider from the profile's
+    /// databases (the host backs each changed file up first and refuses
+    /// when attribution is unsafe), then resolve the episode afresh —
+    /// that resolve starts a new worker on the cleaned profile. False
+    /// when the channel has no CatPawOpen catalogue behind it; nothing
+    /// is touched in that case.
+    func recoverSitePlay(from channel: Channel) async -> Bool {
+        guard playing == channel, let catalog = catalog(for: channel),
+              let context = channel.historyContext,
+              context.episode(in: catalog.video.episodes) != nil else { return false }
+        let site = catalog.client.site
+        guard site.raw["catPawOpen"] != nil,
+              let bundleURL = try? site.scriptURL(origin: catalog.client.origin) else { return false }
+        let http = HTTPClient()
+        let restarted = await EmbeddedNodeHost.shared.restartWorker(bundleURL: bundleURL, origin: catalog.client.origin, http: http)
+        Diagnostics.shared.record(.info, "player", "site-play worker-restart applied=\(restarted) site=\(site.key)")
+        var tokens = [site.key]
+        if let path = site.raw["catPawOpen"]?.string {
+            let parts = path.split(separator: "/").map(String.init)
+            if let spider = parts.first(where: { $0 != "spider" }) { tokens.append(spider) }
+        }
+        for candidate in [channel.url, playing?.url] {
+            let parts = candidate?.path.split(separator: "/").map(String.init) ?? []
+            if parts.first == "live", parts.count > 1 { tokens.append(parts[1]) }
+        }
+        let removed = await EmbeddedNodeHost.shared.invalidateSpiderState(bundleURL: bundleURL, origin: catalog.client.origin, tokens: tokens)
+        Diagnostics.shared.record(.info, "player", "site-play state-invalidated removed=\(removed.count) keys=\(removed.joined(separator: ","))")
+        return reresolvePlayingEpisode(from: channel)
+    }
+
     func cancelEpisodeSelection() {
         episodeRequest = UUID()
         episodeTask?.cancel(); episodeTask = nil; resolvingEpisode = nil

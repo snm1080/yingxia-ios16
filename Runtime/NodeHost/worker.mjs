@@ -23,6 +23,7 @@ setProxy(workerData.proxy);
 globalThis.catDartServerPort = () => messagesPort;
 let server, lastPort, opened = false;
 let activeHTTP = 0, activeHandlers = 0, activeSearchHTTP = 0, activeSearchHandlers = 0;
+let lastMediaAt = 0;
 const searchOperations = new Map();
 const searchActivity = (operation, delta) => {
     if (!operation) return;
@@ -34,7 +35,8 @@ const activity = (delta, search = false, operation) => {
     if (search) activeSearchHTTP = Math.max(0, activeSearchHTTP + delta);
     if (search) searchActivity(operation, delta);
     parentPort.postMessage({ activity: { active: activeHTTP + activeHandlers,
-        searches: activeSearchHTTP + activeSearchHandlers, searchOperations: [...searchOperations.keys()], at: Date.now() } });
+        searches: activeSearchHTTP + activeSearchHandlers, searchOperations: [...searchOperations.keys()], at: Date.now(),
+        mediaAt: lastMediaAt } });
 };
 const relistenLocal = trackLocalHTTPListeners(() => server, activity);
 globalThis.catServerFactory = handler => {
@@ -43,6 +45,11 @@ globalThis.catServerFactory = handler => {
         // playback owner at the exact manual push trigger, before async work.
         // Delayed A callbacks retain A's token after the active page changes.
         const pathname = new URL(req.url || '/', 'http://local').pathname;
+        // Playback the viewer pulls straight from this server (the /live
+        // routes) never passes through the control channel, so the pool
+        // cannot see it in its leases; stamp it, and the pool treats a
+        // worker whose stream is still being fetched as not idle.
+        if (pathname.startsWith('/live/')) lastMediaAt = Date.now();
         if (danmakuOwner && !req.headers['x-wincat-play-session'] &&
             ((req.method === 'POST' && pathname === '/website/danmu/push') ||
              (req.method === 'GET' && ['/danmuput', '/website/danmu/current-play'].includes(pathname))))

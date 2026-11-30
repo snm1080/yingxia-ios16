@@ -1,5 +1,38 @@
 import Foundation
 
+/// The bundle-backed live sources behind the channels a playlist fetch
+/// returned, keyed by channel id. A live channel carries no reference back
+/// to its source, so when a bundle live stream dies mid-playback the player
+/// can only re-resolve it if the fetch that listed it left this behind:
+/// the identity the entry was added under and the source to fetch again.
+/// Only bundle-backed entries are recorded — they are the ones whose
+/// worker can be woken and whose addresses a fresh fetch renews.
+public enum LiveBundleSources {
+    public struct Entry: Sendable {
+        public let identity: String
+        public let source: LiveSource
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    nonisolated(unsafe) private static var order: [String] = []
+
+    public static func record(_ channels: [Channel], identity: String, source: LiveSource) {
+        lock.lock(); defer { lock.unlock() }
+        for channel in channels {
+            if entries[channel.id] == nil { order.append(channel.id) }
+            entries[channel.id] = Entry(identity: identity, source: source)
+        }
+        while entries.count > 256, let oldest = order.first {
+            order.removeFirst()
+            if !order.contains(oldest) { entries[oldest] = nil }
+        }
+    }
+    public static func entry(for channelID: String) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[channelID]
+    }
+}
+
 public struct HTTPClient: Sendable {
     public static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     // Subscription hosts often send a landing page to browser user agents.
@@ -40,7 +73,9 @@ public struct HTTPClient: Sendable {
         #endif
         let (data, finalURL) = try await liveData(url, source: source)
         guard let text = String(data: data, encoding: .utf8) else { throw TVError.unsupported(L10n.text("Live playlists must use UTF-8 encoding.")) }
-        return try Playlist.parse(text, origin: finalURL, headers: source.headers)
+        let listed = try Playlist.parse(text, origin: finalURL, headers: source.headers)
+        if let identity = source.bundle { LiveBundleSources.record(listed, identity: identity, source: source) }
+        return listed
     }
 
     /// A live fetch (playlist or guide) that can outlive its written address. Relocation

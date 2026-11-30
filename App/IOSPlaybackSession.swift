@@ -72,11 +72,33 @@ import TVCore
     /// different episode — or a presented picture — starts a new chain.
     @PerceptionIgnored private var reresolveEscalated = false
     @PerceptionIgnored private var reresolveEscalatedEpisode: String?
+    /// The bundle-backed live source behind the playing channel, recorded
+    /// by the playlist fetch that listed it (`LiveBundleSources`), and
+    /// whether this playback already spent its one automatic re-resolve.
+    /// A live stream that dies after presenting picture — its upstream
+    /// assignment expiring (~60 s), or the bundle worker that served it
+    /// evicted once its resolve-time grace ran out (~120 s) — cannot be
+    /// revived by re-preparing the address in hand; resolving the channel
+    /// afresh through its source is the one remedy, spent once per
+    /// playback however often the stream dies after that.
+    @PerceptionIgnored private var liveBundleIdentity: String?
+    @PerceptionIgnored private var liveBundleSource: LiveSource?
+    @PerceptionIgnored private var liveReresolveUsed = false
+    /// The episode whose site-form play already spent its probe +
+    /// state-invalidation recovery; keyed like the re-resolve escalation,
+    /// so the restart that recovery itself causes cannot spend it twice.
+    @PerceptionIgnored private var siteRecoveryEpisode: String?
     var onPlaybackEnded: (() -> Void)?
     var onUnplayableFile: (() -> String?)?
     /// Asks the store to resolve the failed channel's episode afresh, as the
     /// error page's Try Again does; true when a re-resolve is under way.
     var onEscalateReresolve: (@MainActor (Channel) -> Bool)?
+    /// Asks the store to heal a site-form play whose worker route answers
+    /// no bytes: probe already logged by the session, the store restarts
+    /// the bundle's worker, invalidates the spider's persisted state and
+    /// resolves the episode afresh. True when a re-resolve is under way,
+    /// exactly as with `onEscalateReresolve`.
+    var onSitePlayRecovery: (@MainActor (Channel) async -> Bool)?
     var upcomingEpisode: (@MainActor () async -> Channel?)?
     var playsOn: @MainActor () -> Bool = { false }
     var onAdvance: (@MainActor (Channel) -> Void)?
@@ -296,6 +318,8 @@ import TVCore
         if Self.episodeKey(channel) != reresolveEscalatedEpisode {
             reresolveEscalated = false; reresolveEscalatedEpisode = nil
         }
+        if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil }
+        liveReresolveUsed = false
         if (Self.episodeKey(channel) ?? channel.id) != decoderBadSpotsEpisode {
             decoderBadSpots.removeAll(); decoderBadSpotsEpisode = Self.episodeKey(channel) ?? channel.id
         }
@@ -319,6 +343,11 @@ import TVCore
     }
     private func open(_ prepared: Prepared, channel: Channel, selections: KSPlaybackSelections? = nil) {
         updateRuntimePlaybackPins(Set([channel.url, prepared.url, prepared.audioURL].compactMap { $0 }))
+        // Arm (or clear) the live re-resolve identity for this channel: the
+        // registry only holds bundle-backed live listings, so a miss here
+        // simply leaves the playback without that remedy.
+        let bundleEntry = LiveBundleSources.entry(for: channel.id)
+        liveBundleIdentity = bundleEntry?.identity; liveBundleSource = bundleEntry?.source
         error = nil; loading = true; showsPicture = false; buffering = false
         remoteSkip.begin(channel: channel, isLive: isLive)
         do {
@@ -408,7 +437,7 @@ import TVCore
             steps = []
             // A presented picture closes the failure chain: a failure after
             // this is a new chain and may escalate again.
-            reresolveEscalated = false; reresolveEscalatedEpisode = nil
+            reresolveEscalated = false; reresolveEscalatedEpisode = nil; siteRecoveryEpisode = nil
         }
         showsPicture = engine.hasPicture
         // Playback running well past a recorded bad spot retires it: a
@@ -500,6 +529,8 @@ import TVCore
                 if engine.hasPresentedPicture, decoderRecoveryAttempts == 0,
                    recoverPlayback(reusePrepared: true) { decoderRecoveryAttempts += 1; return }
             } else if recoverPlayback() { return }
+            if beginLiveAutoReresolve(failure) { return }
+            if beginSitePlayRecovery(failure) { return }
             // The session's own recovery only ever re-prepares the address
             // already in hand; when that address itself is dead it fails
             // identically, and only resolving the episode afresh through
@@ -537,6 +568,145 @@ import TVCore
         error = nil; loading = true; buffering = false
         steps = ["正在重新解析播放地址"]
         return true
+    }
+    /// A live stream that presented picture and then died for good. The
+    /// failure chain reaches here only after the session's own recovery
+    /// spent itself re-opening the address in hand — which is precisely
+    /// what cannot help either death: the upstream assignment behind the
+    /// address expired (~60 s in, both decoders reporting bad data at
+    /// once), or the bundle worker that served it was evicted once the
+    /// grace its last resolve bought ran out (~120 s). Resolve the
+    /// channel afresh through the live source that listed it: wake the
+    /// bundle, fetch the playlist again, open the channel it names now.
+    /// Once per playback; a later death goes to the error page as before.
+    /// Not gated on the failure's shape — decoder-class and input-class
+    /// terminals alike — nor on the session's live flag alone: a bundle
+    /// live listing whose descriptor does not say live still qualifies
+    /// through the registry entry its fetch recorded.
+    private func beginLiveAutoReresolve(_ failure: Error) -> Bool {
+        guard engine.hasPresentedPicture, !liveReresolveUsed,
+              let identity = liveBundleIdentity, let source = liveBundleSource,
+              let current = playing ?? sourceChannel, current.historyContext == nil else { return false }
+        liveReresolveUsed = true
+        generation = UUID(); let active = generation
+        restoringPosition = false; seekingSegment = false; pendingResume = nil
+        preparationStarted = Date()
+        error = nil; loading = true; buffering = false
+        steps = ["正在重新连接直播"]
+        Diagnostics.shared.record(.info, "player", "auto re-resolve fired channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url))")
+        recovery = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let http = HTTPClient()
+                _ = await EmbeddedNodeHost.shared.bundleBase(addedAddress: URL(string: identity) ?? current.url, http: http)
+                let listed = try await http.channels(source)
+                guard self.generation == active, !Task.isCancelled else { return }
+                guard let match = listed.first(where: { $0.name == current.name && $0.group == current.group
+                        && ($0.tvgId ?? "") == (current.tvgId ?? "") })
+                        ?? listed.first(where: { $0.name == current.name && $0.group == current.group }) else {
+                    Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: channel no longer listed")
+                    self.surfaceLiveReresolveFailure(failure)
+                    return
+                }
+                let prepared = try await self.prepare(match)
+                guard self.generation == active, !Task.isCancelled else { Self.release(match, prepared); return }
+                let wasPaused = self.paused
+                self.externalSubtitles.prepareForReopen()
+                self.engine.shutdown()
+                if let previous = self.currentPrepared { Self.release(current, previous) }
+                self.currentPrepared = prepared; self.playing = match; self.sourceChannel = match
+                self.pendingResume = nil; self.keepPausedAfterRestore = wasPaused
+                self.recovery = nil
+                self.open(prepared, channel: match)
+                self.startSampler(generation: active)
+                Diagnostics.shared.record(.info, "player", "auto re-resolve recovered addr=\(PlaybackFailureDiagnostics.address(match.url))")
+            } catch {
+                guard self.generation == active, !Task.isCancelled else { return }
+                Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: \(error.localizedDescription)")
+                self.surfaceLiveReresolveFailure(failure)
+            }
+            if self.generation == active { self.recovery = nil }
+        }
+        return true
+    }
+    private func surfaceLiveReresolveFailure(_ failure: Error) {
+        engine.pause()
+        error = failure.localizedDescription; loading = false; buffering = false
+        Diagnostics.shared.record(.error, "player", "auto re-resolve terminal code=\(PlaybackFailureDiagnostics.codes(failure))")
+    }
+    /// A site-form play — a catalogue episode whose resolved address is
+    /// one of the bundle's own /live routes — that fails before any
+    /// picture: the address resolves, the route answers, and the player
+    /// receives no bytes, deterministically, even across app restarts,
+    /// because the bad state is persisted in the bundle's profile rather
+    /// than held in any worker's memory. Probe the address once so the
+    /// export shows what the worker really answered, then hand over to
+    /// the store, which restarts the worker, invalidates the spider's
+    /// persisted state and re-resolves the episode. Once per episode
+    /// chain; the hand-off spends the chain's re-resolve escalation too,
+    /// since the store's remedy already ends in that same re-resolve.
+    private func beginSitePlayRecovery(_ failure: Error) -> Bool {
+        guard !engine.hasPresentedPicture, let onSitePlayRecovery,
+              let channel = sourceChannel ?? playing, channel.historyContext != nil,
+              siteRecoveryEpisode != Self.episodeKey(channel),
+              let playURL = currentPrepared?.backingURL ?? playing?.url,
+              Self.isWorkerLiveRoute(playURL) else { return false }
+        siteRecoveryEpisode = Self.episodeKey(channel)
+        reresolveEscalated = true; reresolveEscalatedEpisode = Self.episodeKey(channel)
+        let active = generation
+        engine.pause()
+        error = nil; loading = true; buffering = false
+        steps = ["正在恢复播放"]
+        Diagnostics.shared.record(.info, "player", "site-play recovery fired addr=\(PlaybackFailureDiagnostics.address(playURL))")
+        recovery = Task { [weak self] in
+            guard let self else { return }
+            await self.probeWorkerPlayAddress(playURL)
+            guard self.generation == active, !Task.isCancelled else { return }
+            let handedOff = await onSitePlayRecovery(channel)
+            guard self.generation == active, !Task.isCancelled else { return }
+            self.recovery = nil
+            if handedOff {
+                Diagnostics.shared.record(.info, "player", "site-play recovery handed off to reresolve")
+            } else {
+                Diagnostics.shared.record(.warning, "player", "site-play recovery unavailable; surfacing failure")
+                self.error = failure.localizedDescription; self.loading = false; self.buffering = false
+            }
+        }
+        return true
+    }
+    private static func isWorkerLiveRoute(_ url: URL) -> Bool {
+        url.scheme == "http" && ["127.0.0.1", "localhost"].contains(url.host ?? "")
+            && url.path.hasPrefix("/live/")
+    }
+    /// One short GET of the address the player just failed on, so the
+    /// diagnostics export carries the worker's real answer — HTTP status
+    /// and the first bytes of body — instead of only the player's error.
+    /// The byte loop is capped both ways: a stream route that never ends
+    /// its response must not hold the recovery up.
+    private func probeWorkerPlayAddress(_ url: URL) async {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "GET"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.connectionProxyDictionary = [:]
+        let probe = URLSession(configuration: configuration)
+        defer { probe.finishTasksAndInvalidate() }
+        do {
+            let (bytes, response) = try await probe.bytes(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            var collected = Data()
+            let deadline = Date().addingTimeInterval(5)
+            for try await byte in bytes {
+                collected.append(byte)
+                if collected.count >= 200 || Date() > deadline { break }
+            }
+            let body = String(decoding: collected, as: UTF8.self)
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            Diagnostics.shared.record(.info, "player", "play-probe status=\(status) body=\(body) addr=\(PlaybackFailureDiagnostics.address(url))")
+        } catch {
+            Diagnostics.shared.record(.warning, "player", "play-probe error=\(error.localizedDescription) addr=\(PlaybackFailureDiagnostics.address(url))")
+        }
     }
     /// What makes two channels the same episode for failure-chain purposes:
     /// the catalogue identity the history and the episode list already use.
@@ -708,12 +878,13 @@ import TVCore
         sourceDanmakuLoading?.cancel(); sourceDanmakuLoading = nil; sourceDanmakuLoaded = false
         if playing != nil { ErrorReports.shared.stoppedPlaying() }
         playing = nil; sourceChannel = nil; activeChannelID = nil; historyContext = nil; pendingResume = nil
+        liveBundleIdentity = nil; liveBundleSource = nil; liveReresolveUsed = false; siteRecoveryEpisode = nil
         requestedResumePosition = nil; restoredPosition = nil; restoringPosition = false; keepPausedAfterRestore = false; lockPaused = false
         skipScope = nil; skipPass = EpisodeSkipPass(); skipSettings = EpisodeSkipSettings()
         editingSkip = false; resumeAfterEditing = false; seekingSegment = false
         transfer = Transfer(); steps = []; switchNotice = nil; orientationPolicy = PlaybackOrientationPolicy()
         qualities = []; quality = nil; showsPicture = false; buffering = false; loading = true
-        onPlaybackEnded = nil; onUnplayableFile = nil; onEscalateReresolve = nil; upcomingEpisode = nil; onAdvance = nil; playsOn = { false }
+        onPlaybackEnded = nil; onUnplayableFile = nil; onEscalateReresolve = nil; onSitePlayRecovery = nil; upcomingEpisode = nil; onAdvance = nil; playsOn = { false }
         clearBoost(); healthyPrefetchSince = nil; upcomingAttempted = false; advancing = false
     }
     /// The device is locking (protected data going away). Video pauses and does

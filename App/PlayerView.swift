@@ -1679,6 +1679,14 @@ extension Store {
     session.onEscalateReresolve = { [weak store, weak session] failed in
         store?.reresolvePlayingEpisode(from: failed, failed: { session?.lineSwitchFailed($0) }) ?? false
     }
+    // A site-form play that fails before any picture, its worker route
+    // answering no bytes, gets the store's deeper remedy once: the worker
+    // is restarted, the spider's persisted state invalidated, and only
+    // then is the episode resolved afresh.
+    session.onSitePlayRecovery = { [weak store] failed in
+        guard let store else { return false }
+        return await store.recoverSitePlay(from: failed)
+    }
     if let context = channel.historyContext, let next = store.nextEpisode(after: channel),
        let catalog = store.catalog(for: channel), context.sourceKey != Bilibili.siteKey {
         session.catalogDanmaku.prefetch(PlaybackHistoryContext(origin: context.origin, site: catalog.client.site,

@@ -137,6 +137,7 @@ export class BundlePool {
             && !instance.playbackPins?.size
             && instance.pending.size === 0 && !instance.relistening && !instance.proxyUpdate
             && (instance.activity?.active || 0) === 0
+            && (instance.activity?.mediaAt || 0) + this.idleMs <= now
             && Math.max(instance.loginUntil || 0, instance.playbackUntil || 0, instance.pageUntil || 0) <= now;
     }
     async room(entry) {
@@ -181,6 +182,17 @@ export class BundlePool {
         entry.retiring = true; this.remove(entry);
         try { await entry.instance.terminate(); }
         finally { this.releaseResident(entry); }
+    }
+    // Retire regardless of the idle test: an explicit recovery action (a
+    // spider's persisted state was just invalidated on disk) needs the
+    // worker gone now, pins and grace windows notwithstanding. The next
+    // request for the key starts a fresh worker on the persisted profile.
+    async forceRetire(entry) {
+        if (entry.retiring || this.entries.get(entry.key) !== entry) return false;
+        entry.retiring = true; this.remove(entry);
+        try { if (entry.instance) await entry.instance.terminate(); }
+        finally { this.releaseResident(entry); }
+        return true;
     }
     changed() { for (const wake of this.waiters) wake(); this.waiters.clear(); }
     changedWithin(ms, signal) {

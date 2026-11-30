@@ -483,6 +483,12 @@ async function sourcePlayback(address, pinned) {
     return { applied: false, pinned: false };
 }
 
+async function restartWorker({ bundle, profile }) {
+    const entry = bundles.get(JSON.stringify([bundle, profile]));
+    if (!entry) return { applied: false };
+    return { applied: await bundlePool.forceRetire(entry) };
+}
+
 const control = http.createServer(async (req, res) => {
     if (req.url?.startsWith('/hls/') || req.url?.startsWith('/media-cache/') || req.url?.startsWith('/dash-cache/') || req.url?.startsWith('/playback/') || req.url?.startsWith('/mt/')) {
         try { await mediaServices.handle(req, res); }
@@ -515,6 +521,7 @@ const control = http.createServer(async (req, res) => {
             return;
         }
         if (input.relocate) { reply({ result: await relocate(String(input.relocate)) }); return; }
+        if (input.restartWorker) { reply(await restartWorker(input.restartWorker)); return; }
         if (input.operationId) finishSource = sourceFence.begin(input.operationId, controller);
         if ('proxy' in input) useProxy(input.proxy);
         const key = JSON.stringify([input.bundle, input.profile]);
