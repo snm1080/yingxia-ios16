@@ -504,15 +504,28 @@ async function restartWorker({ bundle, profile }) {
 // the address never changed).
 async function relistenByPort(port) {
     if (!Number.isInteger(port) || port <= 0) return { applied: false };
+    const snapshot = [];
     for (const entry of bundles.values()) {
         const instance = await entry.pending.catch(() => null);
-        if (!instance || instance.closed || !instance.ports.includes(port)) continue;
-        const previousPort = instance.port;
-        await relistenInstance(instance);
-        log('CATPAW_RELISTEN_PORT', `port ${port} owner relistened ${previousPort} -> ${instance.port}`);
-        return { applied: true, port: instance.port, previousPort };
+        if (!instance || instance.closed) continue;
+        if (instance.ports.includes(port)) {
+            const previousPort = instance.port;
+            await relistenInstance(instance);
+            log('CATPAW_RELISTEN_PORT', `port ${port} owner relistened ${previousPort} -> ${instance.port}`);
+            return { applied: true, port: instance.port, previousPort };
+        }
+        let name = 'bundle';
+        try { name = String(JSON.parse(entry.key)[0] || '').split('/').pop() || 'bundle'; } catch { }
+        snapshot.push(`${name} port=${instance.port} ports=[${instance.ports.join(',')}]`);
     }
-    log('CATPAW_RELISTEN_PORT', `port ${port} has no live owner`);
+    // A miss means the port's owner is not among the live workers: a
+    // replaced worker keeps no history of its predecessor's ports (the
+    // new instance's list starts with its own), and a spider-internal
+    // listener was never in any instance's list at all. Log the live
+    // map either way, so the next ownerless port can be judged from the
+    // export alone: which workers are alive, and which ports each of
+    // them has owned in its lifetime.
+    log('CATPAW_RELISTEN_PORT', `port ${port} has no live owner; live map: ${snapshot.length ? snapshot.join('; ') : '(no live workers)'}`);
     return { applied: false };
 }
 

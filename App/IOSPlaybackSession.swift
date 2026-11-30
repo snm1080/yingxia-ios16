@@ -97,6 +97,36 @@ import TVCore
     /// stream dies after that.
     @PerceptionIgnored private var liveRouteArmed = false
     @PerceptionIgnored private var liveReresolveUsed = false
+    /// Build 65: the one-shot above starved a periodic death. Build 64's
+    /// replay test recovered once, died again ~55 s later, and got no
+    /// second remedy (Sam: "还是要手动点") — but the upstream assignment
+    /// behind these routes dies every ~55–110 s, so a single shot only
+    /// postpones the manual tap by one cycle. A spend now earns the
+    /// next: when the play a re-resolve recovered goes on to present at
+    /// least `liveReresolveReArmSeconds` of real playback before dying
+    /// again, the remedy re-arms; a recovery that dies unpictured or
+    /// almost at once earns nothing, so the build-62 spin (a remedy
+    /// whose own landing re-arms it unconditionally) stays impossible.
+    /// Total spends per play intent are capped regardless of earnings.
+    /// Like `siteRecoveryEpisode`, the ledger is reset by `begin(_:)`
+    /// (the intent boundary), never by `stop()`.
+    @PerceptionIgnored private var liveReresolveSpends = 0
+    /// The playhead position the current recovered play started from —
+    /// the resume point for a replay, zero at the live edge. The next
+    /// death's position minus this is the pictured playback the last
+    /// recovery bought. Nil while no recovery is outstanding.
+    @PerceptionIgnored private var liveReresolveRecoveryBase: Double?
+    private static let liveReresolveSpendCap = 6
+    private static let liveReresolveReArmSeconds: Double = 30
+    /// The last time each port's by-port owner lookup came back empty.
+    /// `prepare(_:)` runs for the player and again for the queued next
+    /// episode, and a port with no live owner has none for any of them;
+    /// asking the host again within the window only repeats the answer
+    /// (build 64's export: two identical verb calls per attempt, every
+    /// attempt). The store's recovery calls the verb directly and is
+    /// not memoised — its one call per intent is the escalation's cue.
+    private static var relistenNoOwnerAt: [Int: Date] = [:]
+    private static let relistenNoOwnerWindow: TimeInterval = 20
     /// The episode whose site-form play already spent its probe +
     /// state-invalidation recovery. The budget belongs to one user play
     /// intent (one tap in the detail page): build 62 kept it in a field
@@ -360,6 +390,7 @@ import TVCore
         }
         if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil; siteRecoveryInFlight = false }
         liveReresolveUsed = false
+        liveReresolveSpends = 0; liveReresolveRecoveryBase = nil
         if (Self.episodeKey(channel) ?? channel.id) != decoderBadSpotsEpisode {
             decoderBadSpots.removeAll(); decoderBadSpotsEpisode = Self.episodeKey(channel) ?? channel.id
         }
@@ -631,9 +662,12 @@ import TVCore
     /// address expired (~60 s in, both decoders reporting bad data at
     /// once), or the bundle worker that served it was evicted once the
     /// grace its last resolve bought ran out (~120 s). Resolve the
-    /// channel afresh and open what it names now. Once per playback; a
-    /// later death goes to the error page as before. Not gated on the
-    /// failure's shape — decoder-class and input-class terminals alike.
+    /// channel afresh and open what it names now. Once per playback at
+    /// first; build 65 lets a spend earn the next (see
+    /// `liveReresolveSpends`), because the assignment death recurs on
+    /// the same ~55–110 s period and one shot only defers the manual
+    /// tap by a single cycle. Not gated on the failure's shape —
+    /// decoder-class and input-class terminals alike.
     /// The arming was decided at open from the session's own facts
     /// (`liveRouteArmed`); builds 62/63 armed from a registry lookup the
     /// guide's catchup plays could never hit (see `open`), which left
@@ -654,9 +688,26 @@ import TVCore
     /// re-issues the original replay request against the same window,
     /// and playback resumes at the position the death interrupted.
     private func beginLiveAutoReresolve(_ failure: Error) -> Bool {
+        // Build 65's re-arm, judged before the one-shot gate so a
+        // qualifying death re-arms in the same pass: the play the last
+        // spend recovered must have presented at least
+        // `liveReresolveReArmSeconds` of real playback (playhead travel
+        // since the recovery opened — the playhead only advances while
+        // pictured, so a recovery that died unpictured or almost at
+        // once measures ~0 and earns nothing), and the intent's total
+        // spends must be under the cap.
+        if liveReresolveUsed, let base = liveReresolveRecoveryBase {
+            let played = position - base
+            if played >= Self.liveReresolveReArmSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
+                liveReresolveUsed = false
+                liveReresolveRecoveryBase = nil
+                Diagnostics.shared.record(.info, "player", "auto re-resolve re-armed played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
+            }
+        }
         guard engine.hasPresentedPicture, !liveReresolveUsed, liveRouteArmed,
               let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
+        liveReresolveSpends += 1
         let resumeAt = position
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
@@ -664,9 +715,9 @@ import TVCore
         error = nil; loading = true; buffering = false
         steps = ["正在重新连接直播"]
         if isLive {
-            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=live channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url))")
+            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=live channel=\(current.name) addr=\(PlaybackFailureDiagnostics.address(current.url)) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
         } else {
-            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=replay channel=\(current.name) target=\(current.url.absoluteString)")
+            Diagnostics.shared.record(.info, "player", "auto re-resolve fired mode=replay channel=\(current.name) target=\(current.url.absoluteString) spend=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
         }
         recovery = Task { [weak self] in
             guard let self else { return }
@@ -699,6 +750,11 @@ import TVCore
                 self.keepPausedAfterRestore = wasPaused
                 self.recovery = nil
                 self.open(prepared, channel: next)
+                // The base the next death is measured against for build
+                // 65's re-arm: the point this recovered play actually
+                // starts from — the resume it will restore to inside
+                // the replay window, the live edge for a live play.
+                self.liveReresolveRecoveryBase = self.isLive ? 0 : (self.pendingResume ?? 0)
                 self.startSampler(generation: active)
                 if self.isLive {
                     Diagnostics.shared.record(.info, "player", "auto re-resolve recovered mode=live addr=\(PlaybackFailureDiagnostics.address(next.url))")
@@ -832,9 +888,20 @@ import TVCore
     private static func reviveWorkerRouteIfDead(_ url: URL) async -> URL {
         if await PlaybackFailureDiagnostics.routeReachable(url, timeout: 3) { return url }
         guard let port = url.port else { return url }
+        // One verb call per port per window (build 65): a port with no
+        // live owner has none for the player's prepare or the queued
+        // episode's, and build 64's export shows the pair of identical
+        // calls landing on every attempt. The store's recovery is the
+        // path that escalates a no-owner answer; it calls the verb
+        // directly and is not memoised.
+        if let missed = Self.relistenNoOwnerAt[port], Date().timeIntervalSince(missed) < Self.relistenNoOwnerWindow {
+            Diagnostics.shared.record(.info, "player", "play route relisten-by-port port=\(port) skipped: no owner already established")
+            return url
+        }
         Diagnostics.shared.record(.warning, "player", "play route dead before hand-off addr=\(PlaybackFailureDiagnostics.address(url)); relistening its owner")
         let relisten = await EmbeddedNodeHost.shared.relistenPort(port)
         Diagnostics.shared.record(.info, "player", "play route relisten-by-port port=\(port) applied=\(relisten.applied) currentPort=\(relisten.port ?? -1) previousPort=\(relisten.previousPort ?? -1)")
+        if !relisten.applied { Self.relistenNoOwnerAt[port] = Date() }
         guard relisten.applied, let current = relisten.port, current != port,
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         components.port = current

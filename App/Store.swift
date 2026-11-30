@@ -1448,9 +1448,11 @@ import TVCore
         guard site.raw["catPawOpen"] != nil,
               let bundleURL = try? site.scriptURL(origin: catalog.client.origin) else { return false }
         let failedPort = channel.url.port
+        var portHasNoOwner = false
         if let failedPort {
             let relisten = await EmbeddedNodeHost.shared.relistenPort(failedPort)
             Diagnostics.shared.record(.info, "player", "site-play relisten-by-port port=\(failedPort) applied=\(relisten.applied) currentPort=\(relisten.port ?? -1) previousPort=\(relisten.previousPort ?? -1) site=\(site.key)")
+            portHasNoOwner = !relisten.applied
         }
         var tokens = [site.key]
         if let path = site.raw["catPawOpen"]?.string {
@@ -1494,6 +1496,15 @@ import TVCore
             reachable = await PlaybackFailureDiagnostics.routeReachable(resolved.url)
             Diagnostics.shared.record(.info, "player", "site-play verify addr=\(PlaybackFailureDiagnostics.address(resolved.url)) reachable=\(reachable) sameAsFailed=\(resolved.url.absoluteString == channel.url.absoluteString)")
         }
+        if !reachable, portHasNoOwner, let failedPort {
+            // Build 65's escalation: the by-port remedy has nobody to
+            // name, so the recovery climbs one level — wake the bundle
+            // the site lives in and re-derive the address from the
+            // woken worker (see `escalateOwnerlessSitePlay`).
+            if await escalateOwnerlessSitePlay(channel: channel, episode: episode, catalog: catalog,
+                                               bundleURL: bundleURL, siteKey: site.key,
+                                               failedPort: failedPort, resolved: resolved) { return true }
+        }
         guard reachable else {
             Diagnostics.shared.record(.warning, "player", resolved.url.absoluteString == channel.url.absoluteString
                 ? "site-play verify failed: address unchanged and still refusing connections"
@@ -1501,6 +1512,71 @@ import TVCore
             return false
         }
         return reresolvePlayingEpisode(from: channel)
+    }
+
+    /// Build 65's escalation for a site play whose failed port has no
+    /// live owner — the case build 64's export pinned down (cctv1 on
+    /// port 58003, every by-port call answering applied=false): the
+    /// address was minted by a worker generation that no longer exists.
+    /// The pool keeps no port history across a replacement — a new
+    /// instance's list starts with its own port — and a host restart
+    /// takes every generation with it, so the rebind has nobody to
+    /// name. Re-resolving cannot mint a way out either: for a
+    /// live2vod-style spider the play address is baked into the episode
+    /// at detail time and /play returns it verbatim (proven against the
+    /// dou bundle: a play id carrying a wrong port comes back with that
+    /// port untouched). The ladder, once per recovery: wake the bundle
+    /// the site lives in, under the registered identity the site's own
+    /// traffic keys on — the wake the live entry self-heal uses;
+    /// acquiring the bundle relistens a worker whose socket died and
+    /// reports the base it listens on now. Re-probe the address in
+    /// hand, since the wake alone heals a route on a listener the
+    /// by-port map never saw. Resolve once more, for spiders that do
+    /// re-mint. And if the resolve still mints the dead port — the
+    /// baked case — rebase the address onto the woken bundle's current
+    /// base (the route is served by the bundle's main server, so the
+    /// path survives the move), probe that, and adopt it only if it
+    /// answers; anything else ends the recovery as before.
+    private func escalateOwnerlessSitePlay(channel: Channel, episode: Episode, catalog: PlaybackCatalog,
+                                           bundleURL: URL, siteKey: String, failedPort: Int,
+                                           resolved: Channel) async -> Bool {
+        Diagnostics.shared.record(.warning, "player", "site-play escalate: port \(failedPort) has no live owner; waking the site's bundle site=\(siteKey)")
+        let base = await EmbeddedNodeHost.shared.bundleBase(addedAddress: bundleURL, http: http)
+        Diagnostics.shared.record(.info, "player", "site-play escalate wake base=\(base.map { PlaybackFailureDiagnostics.address($0) } ?? "nil") site=\(siteKey)")
+        var candidate = resolved
+        var reachable = await PlaybackFailureDiagnostics.routeReachable(candidate.url)
+        if reachable {
+            Diagnostics.shared.record(.info, "player", "site-play escalate: address answers after the wake addr=\(PlaybackFailureDiagnostics.address(candidate.url))")
+            return reresolvePlayingEpisode(from: channel)
+        }
+        do { candidate = try await catalog.client.playback(episode) }
+        catch {
+            Diagnostics.shared.record(.warning, "player", "site-play escalate resolve failed: \(error.localizedDescription)")
+            return false
+        }
+        reachable = await PlaybackFailureDiagnostics.routeReachable(candidate.url)
+        Diagnostics.shared.record(.info, "player", "site-play escalate verify addr=\(PlaybackFailureDiagnostics.address(candidate.url)) reachable=\(reachable) sameAsFailed=\(candidate.url.absoluteString == channel.url.absoluteString)")
+        if reachable { return reresolvePlayingEpisode(from: channel) }
+        guard let base, let basePort = base.port, basePort != failedPort, candidate.url.port == failedPort,
+              var components = URLComponents(url: candidate.url, resolvingAgainstBaseURL: false) else { return false }
+        Diagnostics.shared.record(.warning, "player", "site-play escalate: re-resolve still minted the dead port \(failedPort) after the wake — the address is baked into the episode at detail time and /play returns it verbatim; rebasing onto the woken bundle base port \(basePort)")
+        components.port = basePort
+        guard let rebasedURL = components.url else { return false }
+        let rebased = Channel(name: candidate.name, group: candidate.group, url: rebasedURL, logo: candidate.logo,
+                              tvgId: candidate.tvgId, headers: candidate.headers, skipScope: candidate.skipScope,
+                              historyContext: candidate.historyContext, resumePosition: candidate.resumePosition,
+                              subtitles: candidate.subtitles, playback: candidate.playback)
+        let rebasedReachable = await PlaybackFailureDiagnostics.routeReachable(rebasedURL)
+        Diagnostics.shared.record(.info, "player", "site-play escalate rebased addr=\(PlaybackFailureDiagnostics.address(rebasedURL)) reachable=\(rebasedReachable)")
+        guard rebasedReachable, playing == channel, let context = channel.historyContext else { return false }
+        let saved = visibleHistory.first { $0.context.id == context.id && $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag }
+        var next = catalogChannel(rebased, video: catalog.video, episode: episode, client: catalog.client,
+                                  resumePosition: saved?.resumePosition(for: episode))
+        next.playbackRequestID = UUID()
+        episodeError = nil
+        playing = next
+        Diagnostics.shared.record(.info, "player", "site-play escalate handed off rebased addr=\(PlaybackFailureDiagnostics.address(rebasedURL))")
+        return true
     }
 
     func cancelEpisodeSelection() {
