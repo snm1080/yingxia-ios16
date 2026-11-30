@@ -1452,7 +1452,52 @@ import TVCore
         }
         let removed = await EmbeddedNodeHost.shared.invalidateSpiderState(bundleURL: bundleURL, origin: catalog.client.origin, tokens: tokens)
         Diagnostics.shared.record(.info, "player", "site-play state-invalidated removed=\(removed.count) keys=\(removed.joined(separator: ","))")
+        // Build 63: never hand the player an address on faith. In the
+        // build-62 loop the restart reported success and every re-resolve
+        // still minted the same dead address (its port refused every new
+        // connection while /call kept answering), and the player was
+        // handed it 64 times. Resolve the episode once here — through the
+        // catalogue client, the same channel the site's own traffic uses,
+        // which is also what wakes the fresh worker — and connect to the
+        // address it mints before any handoff: a server answering at all
+        // (any status) is a live route; a refusal is not. The same
+        // address as the one that just failed, still refusing, ends the
+        // recovery here and the failure surfaces as the error page.
+        guard let episode = context.episode(in: catalog.video.episodes) else { return false }
+        let resolved: Channel
+        do { resolved = try await catalog.client.playback(episode) }
+        catch {
+            Diagnostics.shared.record(.warning, "player", "site-play verify resolve failed: \(error.localizedDescription)")
+            return false
+        }
+        let reachable = await Self.probePlayAddressReachable(resolved.url)
+        Diagnostics.shared.record(.info, "player", "site-play verify addr=\(PlaybackFailureDiagnostics.address(resolved.url)) reachable=\(reachable) sameAsFailed=\(resolved.url.absoluteString == channel.url.absoluteString)")
+        guard reachable else {
+            Diagnostics.shared.record(.warning, "player", resolved.url.absoluteString == channel.url.absoluteString
+                ? "site-play verify failed: address unchanged and still refusing connections"
+                : "site-play verify failed: fresh address is not answering either")
+            return false
+        }
         return reresolvePlayingEpisode(from: channel)
+    }
+
+    /// Whether a server answers at this address at all: response headers
+    /// arriving — with any status — prove a listener is up, which is the
+    /// whole question after a dead-socket failure; a connect refusal or a
+    /// silent host fails it. The body is never read, so a stream route
+    /// that never ends its response cannot hold the check up.
+    private static func probePlayAddressReachable(_ url: URL) async -> Bool {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "GET"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.connectionProxyDictionary = [:]
+        let probe = URLSession(configuration: configuration)
+        defer { probe.finishTasksAndInvalidate() }
+        do {
+            let (_, response) = try await probe.bytes(for: request)
+            return (response as? HTTPURLResponse) != nil
+        } catch { return false }
     }
 
     func cancelEpisodeSelection() {

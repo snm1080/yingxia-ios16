@@ -7,6 +7,17 @@ import Foundation
 /// the identity the entry was added under and the source to fetch again.
 /// Only bundle-backed entries are recorded — they are the ones whose
 /// worker can be woken and whose addresses a fresh fetch renews.
+///
+/// Build 63: a second key that leaves the address out. `Channel.id`
+/// embeds the full URL — the worker's ephemeral port included — so a
+/// channel whose address was written under an earlier port (a persisted
+/// favourite or history entry, a list fetched before the worker moved,
+/// any entry opened again after a restart) never matched the id the
+/// listing fetch recorded, and the build-62 arming silently missed the
+/// entry-form open path entirely (a verified A-class death on an entry
+/// channel reached its terminal with no re-resolve armed). The path key
+/// (route path + group + name) is stable across ports, so a channel
+/// listed by a bundle live source arms however it is opened.
 public enum LiveBundleSources {
     public struct Entry: Sendable {
         public let identity: String
@@ -15,21 +26,43 @@ public enum LiveBundleSources {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var entries: [String: Entry] = [:]
     nonisolated(unsafe) private static var order: [String] = []
+    nonisolated(unsafe) private static var pathEntries: [String: Entry] = [:]
+    nonisolated(unsafe) private static var pathOrder: [String] = []
+
+    private static func pathKey(for channel: Channel) -> String {
+        channel.url.path + "|" + channel.group + "|" + channel.name
+    }
 
     public static func record(_ channels: [Channel], identity: String, source: LiveSource) {
         lock.lock(); defer { lock.unlock() }
+        let entry = Entry(identity: identity, source: source)
         for channel in channels {
             if entries[channel.id] == nil { order.append(channel.id) }
-            entries[channel.id] = Entry(identity: identity, source: source)
+            entries[channel.id] = entry
+            let key = pathKey(for: channel)
+            if pathEntries[key] == nil { pathOrder.append(key) }
+            pathEntries[key] = entry
         }
         while entries.count > 256, let oldest = order.first {
             order.removeFirst()
             if !order.contains(oldest) { entries[oldest] = nil }
         }
+        while pathEntries.count > 256, let oldest = pathOrder.first {
+            pathOrder.removeFirst()
+            if !pathOrder.contains(oldest) { pathEntries[oldest] = nil }
+        }
     }
     public static func entry(for channelID: String) -> Entry? {
         lock.lock(); defer { lock.unlock() }
         return entries[channelID]
+    }
+    /// The source behind a channel being opened, by exact id first and
+    /// then by the port-independent path key — the lookup the playback
+    /// session arms its live re-resolve with, so a listed channel arms
+    /// from any entry point, not only from the list that recorded it.
+    public static func entry(for channel: Channel) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[channel.id] ?? pathEntries[pathKey(for: channel)]
     }
 }
 

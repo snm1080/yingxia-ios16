@@ -85,9 +85,26 @@ import TVCore
     @PerceptionIgnored private var liveBundleSource: LiveSource?
     @PerceptionIgnored private var liveReresolveUsed = false
     /// The episode whose site-form play already spent its probe +
-    /// state-invalidation recovery; keyed like the re-resolve escalation,
-    /// so the restart that recovery itself causes cannot spend it twice.
+    /// state-invalidation recovery. The budget belongs to one user play
+    /// intent (one tap in the detail page): build 62 kept it in a field
+    /// `stop()` cleared, and every start — including the landing of the
+    /// recovery's own re-resolve — passes through `stop()`, so the spent
+    /// budget was wiped by the very restart the recovery caused and the
+    /// recovery re-armed forever (64 cycles in the build-62 export).
+    /// Build 63: `stop()` no longer clears it; `start(_:)` decides — a
+    /// start the recovery itself caused (flagged in
+    /// `siteRecoveryInFlight`) keeps the budget, any other start is a
+    /// fresh intent and re-arms it.
     @PerceptionIgnored private var siteRecoveryEpisode: String?
+    @PerceptionIgnored private var siteRecoveryInFlight = false
+    /// Process-lifetime backstop ledger for the site-play recovery, keyed
+    /// by site: the per-intent budget above is the real limit, this only
+    /// guarantees no future re-arm path can spin — at most
+    /// `siteRecoverySessionCap` recoveries per site per app run, each at
+    /// least `siteRecoveryMinimumInterval` after the previous one.
+    private static var siteRecoveryLedger: [String: [Date]] = [:]
+    private static let siteRecoverySessionCap = 4
+    private static let siteRecoveryMinimumInterval: TimeInterval = 15
     var onPlaybackEnded: (() -> Void)?
     var onUnplayableFile: (() -> String?)?
     /// Asks the store to resolve the failed channel's episode afresh, as the
@@ -263,6 +280,16 @@ import TVCore
         // A manual switch to the episode that is already prepared must consume
         // the preparation, not release it in stop() and resolve from cold.
         if consumeUpcoming(for: channel) { return }
+        // The site-play recovery budget is spent per play intent. The
+        // recovery's own re-resolve lands here as a start for the same
+        // episode (flagged when it fired): that start keeps the spent
+        // budget, so the recovery cannot re-arm on its own restart. Any
+        // other start — the user tapping the episode again, switching
+        // episodes and coming back — is a new intent and re-arms it.
+        let recoveryLanding = siteRecoveryInFlight && siteRecoveryEpisode != nil
+            && Self.episodeKey(channel) == siteRecoveryEpisode
+        siteRecoveryInFlight = false
+        if !recoveryLanding { siteRecoveryEpisode = nil }
         stop()
         begin(channel); sourceChannel = channel
         let active = generation
@@ -318,7 +345,7 @@ import TVCore
         if Self.episodeKey(channel) != reresolveEscalatedEpisode {
             reresolveEscalated = false; reresolveEscalatedEpisode = nil
         }
-        if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil }
+        if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil; siteRecoveryInFlight = false }
         liveReresolveUsed = false
         if (Self.episodeKey(channel) ?? channel.id) != decoderBadSpotsEpisode {
             decoderBadSpots.removeAll(); decoderBadSpotsEpisode = Self.episodeKey(channel) ?? channel.id
@@ -346,7 +373,7 @@ import TVCore
         // Arm (or clear) the live re-resolve identity for this channel: the
         // registry only holds bundle-backed live listings, so a miss here
         // simply leaves the playback without that remedy.
-        let bundleEntry = LiveBundleSources.entry(for: channel.id)
+        let bundleEntry = LiveBundleSources.entry(for: channel)
         liveBundleIdentity = bundleEntry?.identity; liveBundleSource = bundleEntry?.source
         error = nil; loading = true; showsPicture = false; buffering = false
         remoteSkip.begin(channel: channel, isLive: isLive)
@@ -437,7 +464,7 @@ import TVCore
             steps = []
             // A presented picture closes the failure chain: a failure after
             // this is a new chain and may escalate again.
-            reresolveEscalated = false; reresolveEscalatedEpisode = nil; siteRecoveryEpisode = nil
+            reresolveEscalated = false; reresolveEscalatedEpisode = nil; siteRecoveryEpisode = nil; siteRecoveryInFlight = false
         }
         showsPicture = engine.hasPicture
         // Playback running well past a recorded bad spot retires it: a
@@ -642,16 +669,31 @@ import TVCore
     /// than held in any worker's memory. Probe the address once so the
     /// export shows what the worker really answered, then hand over to
     /// the store, which restarts the worker, invalidates the spider's
-    /// persisted state and re-resolves the episode. Once per episode
-    /// chain; the hand-off spends the chain's re-resolve escalation too,
-    /// since the store's remedy already ends in that same re-resolve.
+    /// persisted state and re-resolves the episode. Once per play intent
+    /// (see `siteRecoveryEpisode`); the hand-off spends the chain's
+    /// re-resolve escalation too, since the store's remedy already ends
+    /// in that same re-resolve. A process-lifetime backstop ledger caps
+    /// the recovery per site as a second, independent guarantee.
     private func beginSitePlayRecovery(_ failure: Error) -> Bool {
         guard !engine.hasPresentedPicture, let onSitePlayRecovery,
               let channel = sourceChannel ?? playing, channel.historyContext != nil,
               siteRecoveryEpisode != Self.episodeKey(channel),
               let playURL = currentPrepared?.backingURL ?? playing?.url,
               Self.isWorkerLiveRoute(playURL) else { return false }
+        let siteKey = Self.siteRecoverySiteKey(channel, playURL: playURL)
+        let now = Date()
+        let past = Self.siteRecoveryLedger[siteKey] ?? []
+        if past.count >= Self.siteRecoverySessionCap {
+            Diagnostics.shared.record(.warning, "player", "site-play recovery blocked by backstop site=\(siteKey) count=\(past.count) (session cap)")
+            return false
+        }
+        if let last = past.last, now.timeIntervalSince(last) < Self.siteRecoveryMinimumInterval {
+            Diagnostics.shared.record(.warning, "player", "site-play recovery blocked by backstop site=\(siteKey) count=\(past.count) (minimum interval)")
+            return false
+        }
+        Self.siteRecoveryLedger[siteKey] = past + [now]
         siteRecoveryEpisode = Self.episodeKey(channel)
+        siteRecoveryInFlight = true
         reresolveEscalated = true; reresolveEscalatedEpisode = Self.episodeKey(channel)
         let active = generation
         engine.pause()
@@ -668,11 +710,23 @@ import TVCore
             if handedOff {
                 Diagnostics.shared.record(.info, "player", "site-play recovery handed off to reresolve")
             } else {
+                // No re-resolve will land: the in-flight flag must not
+                // leak into the user's next tap and keep its budget spent.
+                self.siteRecoveryInFlight = false
                 Diagnostics.shared.record(.warning, "player", "site-play recovery unavailable; surfacing failure")
                 self.error = failure.localizedDescription; self.loading = false; self.buffering = false
             }
         }
         return true
+    }
+    /// The site a site-play recovery is charged to in the backstop
+    /// ledger: the catalogue's source key when the channel carries one,
+    /// else the play route's family segment, which names the spider.
+    private static func siteRecoverySiteKey(_ channel: Channel, playURL: URL) -> String {
+        if let sourceKey = channel.historyContext?.sourceKey, !sourceKey.isEmpty { return sourceKey }
+        let parts = playURL.path.split(separator: "/").map(String.init)
+        if parts.count > 1, parts[0] == "live" { return "live/\(parts[1])" }
+        return "unknown"
     }
     private static func isWorkerLiveRoute(_ url: URL) -> Bool {
         url.scheme == "http" && ["127.0.0.1", "localhost"].contains(url.host ?? "")
@@ -878,7 +932,11 @@ import TVCore
         sourceDanmakuLoading?.cancel(); sourceDanmakuLoading = nil; sourceDanmakuLoaded = false
         if playing != nil { ErrorReports.shared.stoppedPlaying() }
         playing = nil; sourceChannel = nil; activeChannelID = nil; historyContext = nil; pendingResume = nil
-        liveBundleIdentity = nil; liveBundleSource = nil; liveReresolveUsed = false; siteRecoveryEpisode = nil
+        // The site-play recovery budget (`siteRecoveryEpisode`) is NOT
+        // cleared here: every start passes through stop(), the recovery's
+        // own re-resolve included, and clearing it here is what let the
+        // build-62 recovery re-arm and loop. start(_:) owns its lifetime.
+        liveBundleIdentity = nil; liveBundleSource = nil; liveReresolveUsed = false
         requestedResumePosition = nil; restoredPosition = nil; restoringPosition = false; keepPausedAfterRestore = false; lockPaused = false
         skipScope = nil; skipPass = EpisodeSkipPass(); skipSettings = EpisodeSkipSettings()
         editingSkip = false; resumeAfterEditing = false; seekingSegment = false

@@ -203,9 +203,46 @@ public actor LiveGuideStore {
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif
-        let (data, _) = try await http.liveData(url, source: source, bundleIdentity: LiveGuide.effectiveBundle(for: source))
+        let (data, _) = try await fetchGuide(url, source: source, http: http)
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs
         return programs
+    }
+
+    /// The guide fetch itself, with one retry on a timeout and failure
+    /// logging that names the host of the address actually fetched.
+    /// Build 63: dltv's CCTV8 guide failed twice in one morning with
+    /// NSURLErrorDomain -1001 while the service answered the very URL
+    /// this store builds (ch=CCTV8电视剧, the source's own template) in
+    /// ~1 s from outside, redirect included — the URL construction, the
+    /// encoding and the single-request fetch path all check out, so the
+    /// stall sits on the path between the device and the service, which
+    /// no app code controls. What the app can do is not let one stalled
+    /// attempt fail the whole guide: a timeout earns one fresh attempt
+    /// (a fresh connection, and a second full timeout budget), and both
+    /// the retry and a final failure are logged here with the built
+    /// URL's real host — the view's older failure line parses the raw
+    /// template, whose {name} braces make URL(string:) nil, so its host
+    /// always read "-", which sent one diagnosis chasing a logging
+    /// artifact instead of the fetch.
+    private func fetchGuide(_ url: URL, source: LiveSource, http: HTTPClient) async throws -> (Data, URL) {
+        let identity = LiveGuide.effectiveBundle(for: source)
+        do {
+            return try await http.liveData(url, source: source, bundleIdentity: identity)
+        } catch let error as URLError where error.code == .timedOut {
+            Diagnostics.shared.record(.warning, "live-guide", "epg timeout host=\(url.host() ?? "-") path=\(url.path); retrying once")
+            try? await Task.sleep(for: .seconds(1))
+            do {
+                let answer = try await http.liveData(url, source: source, bundleIdentity: identity)
+                Diagnostics.shared.record(.info, "live-guide", "epg recovered after retry host=\(url.host() ?? "-")")
+                return answer
+            } catch {
+                Diagnostics.shared.failure("live-guide", "epg host=\(url.host() ?? "-")", error)
+                throw error
+            }
+        } catch {
+            Diagnostics.shared.failure("live-guide", "epg host=\(url.host() ?? "-")", error)
+            throw error
+        }
     }
 }
