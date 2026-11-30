@@ -432,28 +432,6 @@ private struct TVChannelGuide: View {
     }
 }
 
-/// Build 69: a channel logo whose written address may belong to a
-/// worker generation that has since moved — resolved at display
-/// (canonical against its bundle's current base, a written loopback
-/// address relocated), with the written address as the fallback the
-/// loader starts from.
-private struct ResolvingLogoImage<Content: View>: View {
-    let url: URL
-    @ViewBuilder let content: (Image) -> Content
-    @State private var target: URL?
-    var body: some View {
-        AsyncImage(url: target ?? url) { phase in
-            WithPerceptionTracking {
-                if let image = phase.image { content(image) }
-            }
-        }
-        .task(id: url) {
-            let resolved = await WorkerAddress.resolve(url, http: HTTPClient())
-            if resolved != url { target = resolved }
-        }
-    }
-}
-
 private struct TVGuideLogo: View {
     let channel: Channel
     let size: CGFloat
@@ -511,6 +489,29 @@ private struct TVGuideCategoryStyle: ButtonStyle {
     }
 }
 #endif
+
+/// Build 69: a channel logo whose written address may belong to a
+/// worker generation that has since moved — resolved at display
+/// (canonical against its bundle's current base, a written loopback
+/// address relocated), with the written address as the fallback the
+/// loader starts from. Declared outside the tvOS guide block above:
+/// the iOS channel card (ChannelLogo) uses it too.
+private struct ResolvingLogoImage<Content: View>: View {
+    let url: URL
+    @ViewBuilder let content: (Image) -> Content
+    @State private var target: URL?
+    var body: some View {
+        AsyncImage(url: target ?? url) { phase in
+            WithPerceptionTracking {
+                if let image = phase.image { content(image) }
+            }
+        }
+        .task(id: url) {
+            let resolved = await WorkerAddress.resolve(url, http: HTTPClient())
+            if resolved != url { target = resolved }
+        }
+    }
+}
 
 struct FavoritesView: View {
     @Environment(Store.self) private var store
