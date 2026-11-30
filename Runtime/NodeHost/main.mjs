@@ -489,6 +489,33 @@ async function restartWorker({ bundle, profile }) {
     return { applied: await bundlePool.forceRetire(entry) };
 }
 
+// Force the worker that owns a loopback port to rebind its bundle server,
+// and report the port it listens on now. A bundle server whose listening
+// socket died while its keep-alive control connections lived on is
+// invisible to every other remedy: /call keeps answering over the
+// established connections, new connections (the player, the app's probe)
+// are refused, the spider keeps minting addresses on the dead port, and
+// the pool's own relisten only runs on a suspend/foreground cycle.
+// Naming the port names the exact instance — the same port-to-instance
+// mapping relocate and sourcePlayback already trust — so the rebind
+// cannot land on a different worker than the one that minted the dead
+// address, the way the (bundle, profile) pair restartWorker derives
+// from a site's identity demonstrably did (builds 62/63: applied=true,
+// the address never changed).
+async function relistenByPort(port) {
+    if (!Number.isInteger(port) || port <= 0) return { applied: false };
+    for (const entry of bundles.values()) {
+        const instance = await entry.pending.catch(() => null);
+        if (!instance || instance.closed || !instance.ports.includes(port)) continue;
+        const previousPort = instance.port;
+        await relistenInstance(instance);
+        log('CATPAW_RELISTEN_PORT', `port ${port} owner relistened ${previousPort} -> ${instance.port}`);
+        return { applied: true, port: instance.port, previousPort };
+    }
+    log('CATPAW_RELISTEN_PORT', `port ${port} has no live owner`);
+    return { applied: false };
+}
+
 const control = http.createServer(async (req, res) => {
     if (req.url?.startsWith('/hls/') || req.url?.startsWith('/media-cache/') || req.url?.startsWith('/dash-cache/') || req.url?.startsWith('/playback/') || req.url?.startsWith('/mt/')) {
         try { await mediaServices.handle(req, res); }
@@ -522,6 +549,7 @@ const control = http.createServer(async (req, res) => {
         }
         if (input.relocate) { reply({ result: await relocate(String(input.relocate)) }); return; }
         if (input.restartWorker) { reply(await restartWorker(input.restartWorker)); return; }
+        if (input.relistenPort) { reply(await relistenByPort(Number(input.relistenPort))); return; }
         if (input.operationId) finishSource = sourceFence.begin(input.operationId, controller);
         if ('proxy' in input) useProxy(input.proxy);
         const key = JSON.stringify([input.bundle, input.profile]);

@@ -1421,14 +1421,23 @@ import TVCore
 
     /// The session's remedy for a site-form play that fails before any
     /// picture while its address — one of the bundle's own /live routes —
-    /// answers no bytes, deterministically across app restarts: the
-    /// spider persisted state it never refreshes, and every fresh worker
-    /// reads the same profile and fails the same way. Restart the worker
-    /// first (so nothing can write the state back over the cleanup), then
-    /// clear the keys attributable to this spider from the profile's
-    /// databases (the host backs each changed file up first and refuses
-    /// when attribution is unsafe), then resolve the episode afresh —
-    /// that resolve starts a new worker on the cleaned profile. False
+    /// answers no bytes. Builds 62/63 blamed the spider's persisted
+    /// profile state and restarted the worker the site's identity keys;
+    /// the build-63 export disproved both halves: the invalidation never
+    /// matched a key, the restart reported success every time, and the
+    /// re-resolve still minted the same dead address, because the restart
+    /// retired a (bundle, profile) pair derived from the site's identity
+    /// — not the worker that minted the address. What is actually dead
+    /// is that worker's listening socket: /call still answers over the
+    /// host's keep-alive connections while every new connection to the
+    /// port is refused. The remedy is therefore addressed by port: force
+    /// the worker that owns the failed address's port to rebind its
+    /// bundle server (the host resolves the port through the same
+    /// mapping `relocate` trusts), then clear the keys attributable to
+    /// this spider from the profile's databases (the build-62 cleanup,
+    /// kept — the host backs each changed file up first and refuses when
+    /// attribution is unsafe), then resolve the episode afresh and
+    /// verify the minted address answers before handing it over. False
     /// when the channel has no CatPawOpen catalogue behind it; nothing
     /// is touched in that case.
     func recoverSitePlay(from channel: Channel) async -> Bool {
@@ -1438,9 +1447,11 @@ import TVCore
         let site = catalog.client.site
         guard site.raw["catPawOpen"] != nil,
               let bundleURL = try? site.scriptURL(origin: catalog.client.origin) else { return false }
-        let http = HTTPClient()
-        let restarted = await EmbeddedNodeHost.shared.restartWorker(bundleURL: bundleURL, origin: catalog.client.origin, http: http)
-        Diagnostics.shared.record(.info, "player", "site-play worker-restart applied=\(restarted) site=\(site.key)")
+        let failedPort = channel.url.port
+        if let failedPort {
+            let relisten = await EmbeddedNodeHost.shared.relistenPort(failedPort)
+            Diagnostics.shared.record(.info, "player", "site-play relisten-by-port port=\(failedPort) applied=\(relisten.applied) currentPort=\(relisten.port ?? -1) previousPort=\(relisten.previousPort ?? -1) site=\(site.key)")
+        }
         var tokens = [site.key]
         if let path = site.raw["catPawOpen"]?.string {
             let parts = path.split(separator: "/").map(String.init)
@@ -1452,26 +1463,37 @@ import TVCore
         }
         let removed = await EmbeddedNodeHost.shared.invalidateSpiderState(bundleURL: bundleURL, origin: catalog.client.origin, tokens: tokens)
         Diagnostics.shared.record(.info, "player", "site-play state-invalidated removed=\(removed.count) keys=\(removed.joined(separator: ","))")
-        // Build 63: never hand the player an address on faith. In the
-        // build-62 loop the restart reported success and every re-resolve
-        // still minted the same dead address (its port refused every new
-        // connection while /call kept answering), and the player was
-        // handed it 64 times. Resolve the episode once here — through the
-        // catalogue client, the same channel the site's own traffic uses,
-        // which is also what wakes the fresh worker — and connect to the
-        // address it mints before any handoff: a server answering at all
-        // (any status) is a live route; a refusal is not. The same
-        // address as the one that just failed, still refusing, ends the
-        // recovery here and the failure surfaces as the error page.
+        // Never hand the player an address on faith (build 63's rule,
+        // kept). Resolve the episode once here — through the catalogue
+        // client, the same channel the site's own traffic uses — and
+        // connect to the address it mints before any handoff: a server
+        // answering at all (any status) is a live route; a refusal is
+        // not. Build 64: when the freshly minted address is dead too but
+        // sits on a different port than the one that just failed (the
+        // rebind moved the worker between the failure and this resolve),
+        // that port's owner gets the same by-port rebind and the resolve
+        // runs once more; a second dead address ends the recovery and
+        // the failure surfaces as the error page.
         guard let episode = context.episode(in: catalog.video.episodes) else { return false }
-        let resolved: Channel
+        var resolved: Channel
         do { resolved = try await catalog.client.playback(episode) }
         catch {
             Diagnostics.shared.record(.warning, "player", "site-play verify resolve failed: \(error.localizedDescription)")
             return false
         }
-        let reachable = await Self.probePlayAddressReachable(resolved.url)
+        var reachable = await PlaybackFailureDiagnostics.routeReachable(resolved.url)
         Diagnostics.shared.record(.info, "player", "site-play verify addr=\(PlaybackFailureDiagnostics.address(resolved.url)) reachable=\(reachable) sameAsFailed=\(resolved.url.absoluteString == channel.url.absoluteString)")
+        if !reachable, let port = resolved.url.port, port != failedPort {
+            let relisten = await EmbeddedNodeHost.shared.relistenPort(port)
+            Diagnostics.shared.record(.info, "player", "site-play relisten-by-port port=\(port) applied=\(relisten.applied) currentPort=\(relisten.port ?? -1) previousPort=\(relisten.previousPort ?? -1) site=\(site.key) (verify address)")
+            do { resolved = try await catalog.client.playback(episode) }
+            catch {
+                Diagnostics.shared.record(.warning, "player", "site-play verify resolve failed: \(error.localizedDescription)")
+                return false
+            }
+            reachable = await PlaybackFailureDiagnostics.routeReachable(resolved.url)
+            Diagnostics.shared.record(.info, "player", "site-play verify addr=\(PlaybackFailureDiagnostics.address(resolved.url)) reachable=\(reachable) sameAsFailed=\(resolved.url.absoluteString == channel.url.absoluteString)")
+        }
         guard reachable else {
             Diagnostics.shared.record(.warning, "player", resolved.url.absoluteString == channel.url.absoluteString
                 ? "site-play verify failed: address unchanged and still refusing connections"
@@ -1479,25 +1501,6 @@ import TVCore
             return false
         }
         return reresolvePlayingEpisode(from: channel)
-    }
-
-    /// Whether a server answers at this address at all: response headers
-    /// arriving — with any status — prove a listener is up, which is the
-    /// whole question after a dead-socket failure; a connect refusal or a
-    /// silent host fails it. The body is never read, so a stream route
-    /// that never ends its response cannot hold the check up.
-    private static func probePlayAddressReachable(_ url: URL) async -> Bool {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-        request.httpMethod = "GET"
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.connectionProxyDictionary = [:]
-        let probe = URLSession(configuration: configuration)
-        defer { probe.finishTasksAndInvalidate() }
-        do {
-            let (_, response) = try await probe.bytes(for: request)
-            return (response as? HTTPURLResponse) != nil
-        } catch { return false }
     }
 
     func cancelEpisodeSelection() {

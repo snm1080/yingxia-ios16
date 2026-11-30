@@ -317,6 +317,32 @@ public actor EmbeddedNodeHost {
         return response?["applied"] == .bool(true)
     }
 
+    /// Forces the worker that owns a loopback port to rebind its bundle
+    /// server, and reports the port it listens on now. The remedy is
+    /// addressed by port, not by bundle identity: a bundle server whose
+    /// listening socket died while its keep-alive control connections
+    /// lived on keeps answering /call and minting addresses on the dead
+    /// port, and the (bundle, profile) pair a site names does not
+    /// necessarily key the worker that minted the address — builds 62/63
+    /// retired a derived pair, reported success, and the dead address
+    /// never changed. The host resolves the port through the same
+    /// port-to-instance mapping `relocate` trusts, so the rebind lands
+    /// on the worker that actually owns the address. `applied` is false
+    /// when no live worker owns the port.
+    public func relistenPort(_ port: Int) async -> (applied: Bool, port: Int?, previousPort: Int?) {
+        guard Self.available, port > 0,
+              let control = try? await start(),
+              let verb = try? JSONEncoder().encode(["relistenPort": JSONValue.number(Double(port))]) else { return (false, nil, nil) }
+        let answer: Data
+        do { answer = try await send(verb, to: control) }
+        catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+            guard let fresh = try? await relisten(after: control), let data = try? await send(verb, to: fresh) else { return (false, nil, nil) }
+            answer = data
+        } catch { return (false, nil, nil) }
+        let response = try? JSONDecoder().decode([String: JSONValue].self, from: answer)
+        return (response?["applied"] == .bool(true), response?["port"]?.int, response?["previousPort"]?.int)
+    }
+
     /// Removes one spider's persisted state from a bundle profile's
     /// databases, for a play failure that points at poisoned state: the
     /// spider resolves an address that answers no bytes, and a fresh

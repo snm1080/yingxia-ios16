@@ -74,7 +74,16 @@ public enum LiveGuide {
     }
 
     public static func epgURL(source: LiveSource, channel: Channel, date: Date) -> URL? {
-        guard let template = effectiveTemplate(for: source), canFill(template, for: channel) else { return nil }
+        guard let template = effectiveTemplate(for: source) else { return nil }
+        return epgURL(template: template, source: source, channel: channel, date: date)
+    }
+
+    /// The guide address one named template builds for this channel and
+    /// day, whoever's template it is — the store's global-template
+    /// fallback builds the same channel's address under the viewer's
+    /// global template without disturbing the normal priority.
+    static func epgURL(template: String, source: LiveSource, channel: Channel, date: Date) -> URL? {
+        guard canFill(template, for: channel) else { return nil }
         // `{name}` lands in a query value and a channel name is display text —
         // often Chinese, sometimes carrying separators — so it is percent-encoded
         // for a query slot; `{id}` is a URL-safe tvg-id and stays verbatim, as
@@ -203,7 +212,7 @@ public actor LiveGuideStore {
         if url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(url) { url = relocated }
         #endif
-        let (data, _) = try await fetchGuide(url, source: source, http: http)
+        let (data, _) = try await fetchGuide(url, source: source, channel: channel, date: date, http: http)
         let programs = try LiveGuide.programs(from: data, day: date)
         cache[key] = programs
         return programs
@@ -225,8 +234,22 @@ public actor LiveGuideStore {
     /// template, whose {name} braces make URL(string:) nil, so its host
     /// always read "-", which sent one diagnosis chasing a logging
     /// artifact instead of the fetch.
-    private func fetchGuide(_ url: URL, source: LiveSource, http: HTTPClient) async throws -> (Data, URL) {
+    ///
+    /// Build 64: the build-63 export showed the retry is not always
+    /// enough — a third-party template host (epg.112114.xyz, dltv's
+    /// EPG直播 group) burned two full 25 s budgets back to back while
+    /// answering in under a second from outside, and the viewer's own
+    /// global template (his own service) stayed healthy throughout. So
+    /// when the source's own template times out and the retry fails too,
+    /// the same channel is fetched once under the global template, when
+    /// one is set and differs from the source's own. Failure-only: the
+    /// normal priority (source's own template first) is untouched. The
+    /// full built address — channel name included — is logged at fetch
+    /// start and on the fallback, so an export shows exactly what was
+    /// asked of which service.
+    private func fetchGuide(_ url: URL, source: LiveSource, channel: Channel, date: Date, http: HTTPClient) async throws -> (Data, URL) {
         let identity = LiveGuide.effectiveBundle(for: source)
+        Diagnostics.shared.record(.info, "live-guide", "epg fetch url=\(url.absoluteString)")
         do {
             return try await http.liveData(url, source: source, bundleIdentity: identity)
         } catch let error as URLError where error.code == .timedOut {
@@ -237,12 +260,35 @@ public actor LiveGuideStore {
                 Diagnostics.shared.record(.info, "live-guide", "epg recovered after retry host=\(url.host() ?? "-")")
                 return answer
             } catch {
+                if let answer = await globalTemplateFallback(source: source, channel: channel, date: date, http: http) { return answer }
                 Diagnostics.shared.failure("live-guide", "epg host=\(url.host() ?? "-")", error)
                 throw error
             }
         } catch {
             Diagnostics.shared.failure("live-guide", "epg host=\(url.host() ?? "-")", error)
             throw error
+        }
+    }
+
+    /// One fetch of the same channel's guide under the viewer's global
+    /// template, for when the source's own template host has black-holed
+    /// two attempts in a row. Only a source that declares its own
+    /// template can fall back at all (a source without one already runs
+    /// under the global template), and only to a global template that is
+    /// set, differs from the source's own, and can be filled for this
+    /// channel. Nil when no fallback applies or the fallback fetch fails
+    /// too; the outcome is logged either way.
+    private func globalTemplateFallback(source: LiveSource, channel: Channel, date: Date, http: HTTPClient) async -> (Data, URL)? {
+        guard let own = source.epg, let global = LiveGuideSettings.template, global != own,
+              let url = LiveGuide.epgURL(template: global, source: source, channel: channel, date: date) else { return nil }
+        Diagnostics.shared.record(.warning, "live-guide", "epg falling back to global template url=\(url.absoluteString)")
+        do {
+            let answer = try await http.liveData(url, source: source, bundleIdentity: LiveGuideSettings.bundle)
+            Diagnostics.shared.record(.info, "live-guide", "epg recovered via global fallback host=\(url.host() ?? "-")")
+            return answer
+        } catch {
+            Diagnostics.shared.failure("live-guide", "epg global fallback host=\(url.host() ?? "-")", error)
+            return nil
         }
     }
 }

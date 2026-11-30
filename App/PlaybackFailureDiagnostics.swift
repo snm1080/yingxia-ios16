@@ -29,4 +29,26 @@ enum PlaybackFailureDiagnostics {
         let port = url.port.map { ":\($0)" } ?? ""
         return "\(host)\(port)\(url.path())"
     }
+
+    /// Whether a server answers at this address at all, asked on a brand
+    /// new connection: response headers arriving — with any status —
+    /// prove a listener is up, which is the whole question after a
+    /// dead-socket failure; a connect refusal or a silent host fails it.
+    /// The body is never read, so a stream route that never ends its
+    /// response cannot hold the check up. Shared by the playback
+    /// session's pre-handoff check and the store's site-play recovery,
+    /// which must agree on what "alive" means.
+    static func routeReachable(_ url: URL, timeout: TimeInterval = 5) async -> Bool {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.connectionProxyDictionary = [:]
+        let probe = URLSession(configuration: configuration)
+        defer { probe.finishTasksAndInvalidate() }
+        do {
+            let (_, response) = try await probe.bytes(for: request)
+            return (response as? HTTPURLResponse) != nil
+        } catch { return false }
+    }
 }

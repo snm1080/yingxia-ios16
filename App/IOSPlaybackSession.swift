@@ -72,17 +72,30 @@ import TVCore
     /// different episode — or a presented picture — starts a new chain.
     @PerceptionIgnored private var reresolveEscalated = false
     @PerceptionIgnored private var reresolveEscalatedEpisode: String?
-    /// The bundle-backed live source behind the playing channel, recorded
-    /// by the playlist fetch that listed it (`LiveBundleSources`), and
-    /// whether this playback already spent its one automatic re-resolve.
-    /// A live stream that dies after presenting picture — its upstream
-    /// assignment expiring (~60 s), or the bundle worker that served it
-    /// evicted once its resolve-time grace ran out (~120 s) — cannot be
-    /// revived by re-preparing the address in hand; resolving the channel
-    /// afresh through its source is the one remedy, spent once per
-    /// playback however often the stream dies after that.
-    @PerceptionIgnored private var liveBundleIdentity: String?
-    @PerceptionIgnored private var liveBundleSource: LiveSource?
+    /// Whether the playing channel is armed for the automatic live
+    /// re-resolve, and whether this playback already spent it. Builds
+    /// 62/63 armed it from the `LiveBundleSources` registry — a
+    /// view-side table the playlist fetch populates, consulted in
+    /// `open(_:)` by channel identity. The build-63 export showed two
+    /// textbook deaths (everPicture, terminal, ~120 s in) with not one
+    /// re-resolve line: the consultation keys on the channel's name,
+    /// and a guide play renames its channel ("台名 · 节目标题") before
+    /// the session ever sees it, so the lookup missed for exactly the
+    /// entry/guide opens the remedy exists for; any open whose listing
+    /// fetch the registry missed disarmed silently the same way. Build
+    /// 64 arms from facts the session itself holds: the play address is
+    /// one of the bundle workers' own /live routes and the channel
+    /// carries no catalogue episode behind it (a live listing's channel,
+    /// however it was opened — list, entry, or guide, live phase or
+    /// catchup). The registry survives only as a data source for the
+    /// refetch, looked up again when the remedy fires. A live stream
+    /// that dies after presenting picture — its upstream assignment
+    /// expiring (~60 s), or the bundle worker that served it evicted
+    /// once its resolve-time grace ran out (~120 s) — cannot be revived
+    /// by re-preparing the address in hand; resolving the channel afresh
+    /// is the one remedy, spent once per playback however often the
+    /// stream dies after that.
+    @PerceptionIgnored private var liveRouteArmed = false
     @PerceptionIgnored private var liveReresolveUsed = false
     /// The episode whose site-form play already spent its probe +
     /// state-invalidation recovery. The budget belongs to one user play
@@ -370,11 +383,18 @@ import TVCore
     }
     private func open(_ prepared: Prepared, channel: Channel, selections: KSPlaybackSelections? = nil) {
         updateRuntimePlaybackPins(Set([channel.url, prepared.url, prepared.audioURL].compactMap { $0 }))
-        // Arm (or clear) the live re-resolve identity for this channel: the
-        // registry only holds bundle-backed live listings, so a miss here
-        // simply leaves the playback without that remedy.
-        let bundleEntry = LiveBundleSources.entry(for: channel)
-        liveBundleIdentity = bundleEntry?.identity; liveBundleSource = bundleEntry?.source
+        // Arm (or clear) the live re-resolve for this playback, from the
+        // session's own facts (build 64; see `liveRouteArmed`): a worker
+        // /live route behind a channel with no catalogue episode is a
+        // live source's channel, from whichever entry point opened it.
+        // The registry is no longer consulted here — it keyed on the
+        // channel's name, which a guide play rewrites before the session
+        // sees the channel, and its miss disarmed the remedy silently.
+        liveRouteArmed = channel.historyContext == nil
+            && (Self.isWorkerLiveRoute(channel.url) || Self.isWorkerLiveRoute(prepared.backingURL))
+        if liveRouteArmed {
+            Diagnostics.shared.record(.info, "player", "live auto-reresolve armed addr=\(PlaybackFailureDiagnostics.address(prepared.backingURL))")
+        }
         error = nil; loading = true; showsPicture = false; buffering = false
         remoteSkip.begin(channel: channel, isLive: isLive)
         do {
@@ -603,17 +623,26 @@ import TVCore
     /// address expired (~60 s in, both decoders reporting bad data at
     /// once), or the bundle worker that served it was evicted once the
     /// grace its last resolve bought ran out (~120 s). Resolve the
-    /// channel afresh through the live source that listed it: wake the
-    /// bundle, fetch the playlist again, open the channel it names now.
-    /// Once per playback; a later death goes to the error page as before.
-    /// Not gated on the failure's shape — decoder-class and input-class
-    /// terminals alike — nor on the session's live flag alone: a bundle
-    /// live listing whose descriptor does not say live still qualifies
-    /// through the registry entry its fetch recorded.
+    /// channel afresh and open what it names now. Once per playback; a
+    /// later death goes to the error page as before. Not gated on the
+    /// failure's shape — decoder-class and input-class terminals alike —
+    /// nor on the session's live flag: the arming was decided at open
+    /// from the session's own facts (`liveRouteArmed`), because the
+    /// registry consultation builds 62/63 armed from missed exactly the
+    /// entry/guide opens (a guide play renames its channel before the
+    /// session sees it, and the registry keys on the name).
+    ///
+    /// Two ways to a fresh address, in order: when the listing that
+    /// recorded this channel can be found again (the registry, retried
+    /// under the channel's un-renamed name), wake its bundle and fetch
+    /// the playlist again — the fresh listing also heals a moved worker.
+    /// Otherwise re-prepare the channel itself: preparation relocates a
+    /// loopback address onto the port its worker listens on now and
+    /// re-asks the route, which is what the error page's Try Again
+    /// amounts to for a channel with no catalogue behind it.
     private func beginLiveAutoReresolve(_ failure: Error) -> Bool {
-        guard engine.hasPresentedPicture, !liveReresolveUsed,
-              let identity = liveBundleIdentity, let source = liveBundleSource,
-              let current = playing ?? sourceChannel, current.historyContext == nil else { return false }
+        guard engine.hasPresentedPicture, !liveReresolveUsed, liveRouteArmed,
+              let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
@@ -624,29 +653,33 @@ import TVCore
         recovery = Task { [weak self] in
             guard let self else { return }
             do {
-                let http = HTTPClient()
-                _ = await EmbeddedNodeHost.shared.bundleBase(addedAddress: URL(string: identity) ?? current.url, http: http)
-                let listed = try await http.channels(source)
-                guard self.generation == active, !Task.isCancelled else { return }
-                guard let match = listed.first(where: { $0.name == current.name && $0.group == current.group
-                        && ($0.tvgId ?? "") == (current.tvgId ?? "") })
-                        ?? listed.first(where: { $0.name == current.name && $0.group == current.group }) else {
-                    Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: channel no longer listed")
-                    self.surfaceLiveReresolveFailure(failure)
-                    return
+                let next: Channel
+                if let entry = Self.liveSourceEntry(for: current) {
+                    let http = HTTPClient()
+                    _ = await EmbeddedNodeHost.shared.bundleBase(addedAddress: URL(string: entry.identity) ?? current.url, http: http)
+                    let listed = try await http.channels(entry.source)
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    guard let match = Self.matchListedChannel(listed, for: current) else {
+                        Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: channel no longer listed")
+                        self.surfaceLiveReresolveFailure(failure)
+                        return
+                    }
+                    next = match
+                } else {
+                    next = current
                 }
-                let prepared = try await self.prepare(match)
-                guard self.generation == active, !Task.isCancelled else { Self.release(match, prepared); return }
+                let prepared = try await self.prepare(next)
+                guard self.generation == active, !Task.isCancelled else { Self.release(next, prepared); return }
                 let wasPaused = self.paused
                 self.externalSubtitles.prepareForReopen()
                 self.engine.shutdown()
                 if let previous = self.currentPrepared { Self.release(current, previous) }
-                self.currentPrepared = prepared; self.playing = match; self.sourceChannel = match
+                self.currentPrepared = prepared; self.playing = next; self.sourceChannel = next
                 self.pendingResume = nil; self.keepPausedAfterRestore = wasPaused
                 self.recovery = nil
-                self.open(prepared, channel: match)
+                self.open(prepared, channel: next)
                 self.startSampler(generation: active)
-                Diagnostics.shared.record(.info, "player", "auto re-resolve recovered addr=\(PlaybackFailureDiagnostics.address(match.url))")
+                Diagnostics.shared.record(.info, "player", "auto re-resolve recovered addr=\(PlaybackFailureDiagnostics.address(next.url))")
             } catch {
                 guard self.generation == active, !Task.isCancelled else { return }
                 Diagnostics.shared.record(.warning, "player", "auto re-resolve failed: \(error.localizedDescription)")
@@ -655,6 +688,34 @@ import TVCore
             if self.generation == active { self.recovery = nil }
         }
         return true
+    }
+    /// The registry entry behind a channel being re-resolved, retried
+    /// under the channel's base name when the exact lookup misses: a
+    /// guide play renames its channel to "台名 · 节目标题", and both of
+    /// the registry's keys embed the name, so the renamed channel can
+    /// only be found through the channel it was renamed from. The URL
+    /// survives the rename (a catchup address is the channel's own
+    /// address plus its window), so the retry keeps it.
+    private static func liveSourceEntry(for channel: Channel) -> LiveBundleSources.Entry? {
+        if let entry = LiveBundleSources.entry(for: channel) { return entry }
+        guard let cut = channel.name.range(of: " · ") else { return nil }
+        let base = Channel(name: String(channel.name[..<cut.lowerBound]), group: channel.group, url: channel.url,
+                           logo: channel.logo, tvgId: channel.tvgId, headers: channel.headers)
+        return LiveBundleSources.entry(for: base)
+    }
+    /// The channel a fresh listing offers for the one that died: exact
+    /// name first, then the base name a guide play renamed away from,
+    /// then — the rename-proof identity — the same route path in the
+    /// same group (a catchup address keeps its channel's path).
+    private static func matchListedChannel(_ listed: [Channel], for current: Channel) -> Channel? {
+        let baseName = current.name.range(of: " · ").map { String(current.name[..<$0.lowerBound]) } ?? current.name
+        return listed.first(where: { $0.name == current.name && $0.group == current.group
+                && ($0.tvgId ?? "") == (current.tvgId ?? "") })
+            ?? listed.first(where: { $0.name == current.name && $0.group == current.group })
+            ?? listed.first(where: { $0.name == baseName && $0.group == current.group
+                && ($0.tvgId ?? "") == (current.tvgId ?? "") })
+            ?? listed.first(where: { $0.name == baseName && $0.group == current.group })
+            ?? listed.first(where: { $0.url.path == current.url.path && $0.group == current.group })
     }
     private func surfaceLiveReresolveFailure(_ failure: Error) {
         engine.pause()
@@ -731,6 +792,31 @@ import TVCore
     private static func isWorkerLiveRoute(_ url: URL) -> Bool {
         url.scheme == "http" && ["127.0.0.1", "localhost"].contains(url.host ?? "")
             && url.path.hasPrefix("/live/")
+    }
+    /// The pre-handoff remedy for a worker /live route that answers no
+    /// new connection: force the worker that owns its port to rebind its
+    /// bundle server (the host resolves the port through the same
+    /// mapping `relocate` trusts, so the rebind lands on the worker that
+    /// minted the address — the build-62/63 restart named a derived
+    /// (bundle, profile) pair instead and never touched it), rewrite the
+    /// address onto the port the owner listens on now, and probe the
+    /// rewritten address once. The address is returned either way —
+    /// rewritten when a rebind applied, as it stood when no live worker
+    /// owns the port — and every step is logged, so an export shows the
+    /// ownership hit and the ports before and after.
+    private static func reviveWorkerRouteIfDead(_ url: URL) async -> URL {
+        if await PlaybackFailureDiagnostics.routeReachable(url, timeout: 3) { return url }
+        guard let port = url.port else { return url }
+        Diagnostics.shared.record(.warning, "player", "play route dead before hand-off addr=\(PlaybackFailureDiagnostics.address(url)); relistening its owner")
+        let relisten = await EmbeddedNodeHost.shared.relistenPort(port)
+        Diagnostics.shared.record(.info, "player", "play route relisten-by-port port=\(port) applied=\(relisten.applied) currentPort=\(relisten.port ?? -1) previousPort=\(relisten.previousPort ?? -1)")
+        guard relisten.applied, let current = relisten.port, current != port,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        components.port = current
+        guard let rewritten = components.url else { return url }
+        let reachable = await PlaybackFailureDiagnostics.routeReachable(rewritten, timeout: 3)
+        Diagnostics.shared.record(.info, "player", "play route rewritten addr=\(PlaybackFailureDiagnostics.address(rewritten)) reachable=\(reachable)")
+        return rewritten
     }
     /// One short GET of the address the player just failed on, so the
     /// diagnostics export carries the worker's real answer — HTTP status
@@ -936,7 +1022,7 @@ import TVCore
         // cleared here: every start passes through stop(), the recovery's
         // own re-resolve included, and clearing it here is what let the
         // build-62 recovery re-arm and loop. start(_:) owns its lifetime.
-        liveBundleIdentity = nil; liveBundleSource = nil; liveReresolveUsed = false
+        liveRouteArmed = false; liveReresolveUsed = false
         requestedResumePosition = nil; restoredPosition = nil; restoringPosition = false; keepPausedAfterRestore = false; lockPaused = false
         skipScope = nil; skipPass = EpisodeSkipPass(); skipSettings = EpisodeSkipSettings()
         editingSkip = false; resumeAfterEditing = false; seekingSegment = false
@@ -1098,6 +1184,16 @@ import TVCore
         // a suspended local server; keep its path, selected quality and query.
         if address.scheme == "http", ["127.0.0.1", "localhost"].contains(address.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(address) { address = relocated }
+        // Relocation cannot see a worker whose listening socket died
+        // while the worker itself lived on: the host still believes the
+        // port, so it maps the address onto itself. A /live route is
+        // therefore probed on a fresh connection before it is handed
+        // over; a dead one earns its owner a rebind, addressed by port,
+        // and the address is rewritten onto the port the owner listens
+        // on now and probed once more. A route still dead after that is
+        // handed over as it stands — the failure chain and the site-play
+        // recovery keep their own verified say over it.
+        if Self.isWorkerLiveRoute(address) { address = await Self.reviveWorkerRouteIfDead(address) }
         if CloudFiles.isFile(address) { address = try await CloudFiles.prepare(address) }
         if let source = await CloudStreams.source(for: address) {
             address = source.url; headers.merge(source.headers) { _, value in value }

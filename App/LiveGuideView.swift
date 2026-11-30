@@ -150,7 +150,11 @@ struct LiveGuideView: View {
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
-            Diagnostics.shared.failure("live-guide", "epg host=\(LiveGuide.effectiveTemplate(for: source).flatMap { URL(string: $0)?.host() } ?? "-")", error)
+            // The store's fetch lines carry the built address and its real
+            // host; this line used to parse the raw template for a host,
+            // whose {name} braces make URL(string:) nil, so it always read
+            // "host=-" and shadowed the store's truthful line as a twin.
+            Diagnostics.shared.failure("live-guide", "epg load failed channel=\(channel.name)", error)
             programs = []
             failed = true
         }
