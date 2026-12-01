@@ -8,8 +8,12 @@ struct HistoryPoster: View {
     @Environment(Store.self) private var store
     let entry: PlaybackHistoryEntry
     private var image: URL? {
+        // The gate only passes http(s) addresses; a canonical worker poster (a live spider's
+        // channel logo) goes to the loader as it stands — it resolves at fetch, as on the
+        // catalog cards since build 73.
         PosterPresentation.imageURL(entry.context.poster,
                                     excluding: [entry.context.origin.absoluteString, entry.context.videoID, entry.context.episodeID])
+            ?? entry.context.poster.flatMap { WorkerAddress.isCanonical($0) ? $0 : nil }
     }
     var body: some View {
         WithPerceptionTracking {

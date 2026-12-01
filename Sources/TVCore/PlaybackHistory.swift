@@ -79,8 +79,19 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
                 poster: URL? = nil, episodeID: String, episodeName: String, episodeFlag: String) {
         self.origin = origin; self.sourceKey = sourceKey; self.sourceName = sourceName
         self.videoID = videoID; self.videoName = videoName
-        self.poster = PosterPresentation.imageURL(poster, excluding: [origin.absoluteString, videoID, episodeID])
+        self.poster = Self.displayPoster(poster, excluding: [origin.absoluteString, videoID, episodeID])
         self.episodeID = episodeID; self.episodeName = episodeName; self.episodeFlag = episodeFlag
+    }
+
+    /// The presentation gate only passes http(s) addresses, but a worker's own artwork (a live
+    /// spider's channel logos among them) arrives in canonical form since build 69 — the gate
+    /// nilled it here, so history kept no cover for those plays at all and the history card's
+    /// own fetch point had nothing left to show. A canonical poster is kept as it stands (the
+    /// loader resolves it at fetch, as on the catalog cards since build 73); the gate itself and
+    /// its media-address exclusions still decide everything else.
+    private static func displayPoster(_ poster: URL?, excluding mediaAddresses: [String]) -> URL? {
+        PosterPresentation.imageURL(poster, excluding: mediaAddresses)
+            ?? poster.flatMap { WorkerAddress.isCanonical($0) && !mediaAddresses.contains($0.absoluteString) ? $0 : nil }
     }
 
     public init(origin: URL, site: Site, video: Video, episode: Episode) {
@@ -99,7 +110,7 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
     public func replacingPoster(_ poster: URL?, headers: [String: String] = [:], confirmed: Bool = false,
                                 confirmedAt: Date? = nil) -> Self {
         var result = self
-        result.poster = PosterPresentation.imageURL(poster, excluding: [origin.absoluteString, videoID, episodeID])
+        result.poster = Self.displayPoster(poster, excluding: [origin.absoluteString, videoID, episodeID])
         let clean = result.poster == nil ? [:] : PosterPresentation.imageHeaders(headers)
         result.posterHeaders = clean.isEmpty ? nil : clean
         result.posterIsConfirmed = confirmed || confirmedAt != nil ? confirmed : nil

@@ -2889,8 +2889,25 @@ struct VideoDetailView: View {
         // A home hint was injected before opening this push page. If its TMDB work is rejected,
         // it is no longer a source fallback; use the fixed placeholder until the source is refreshed.
         let rejectedHint = rejectedArtworkSelection && (source == metadataHint?.poster || source == rejectedArtworkURL)
-        return PosterPresentation.replacing(rejectedHint ? nil : source,
+        let resolved = PosterPresentation.replacing(rejectedHint ? nil : source,
                                             headers: raw.posterHeaders, in: raw)
+        // The presentation gate only passes http(s) addresses, and both catalogDetail and
+        // replacing route the poster through it — so a worker's own artwork in canonical form
+        // (a live spider's channel logos, since build 69) was nilled here and the detail hero
+        // had no cover at all. Restore the source's canonical poster, in the same preference
+        // order catalogDetail applies (detail first, the listing first for Python sources) and
+        // under the same media-address exclusions; the loader resolves it at fetch, as on the
+        // catalog cards since build 73.
+        guard resolved.poster == nil, !rejectedHint, let canonical = canonicalSourcePoster else { return resolved }
+        return resolved.keepingPoster(canonical, headers: resolved.posterHeaders)
+    }
+    /// The source's own poster in canonical worker form, when the gate dropped it.
+    private var canonicalSourcePoster: URL? {
+        let excluded = [video.id, (detail ?? video).id] + (detail ?? video).episodes.map(\.address)
+        let ordered = client.site.runtime == .python
+            ? [video.poster, (detail ?? video).poster]
+            : [(detail ?? video).poster, video.poster]
+        return ordered.compactMap { $0 }.first { WorkerAddress.isCanonical($0) && !excluded.contains($0.absoluteString) }
     }
     private var matchedArtwork: URL? {
         guard tmdb.phase == .matched,
