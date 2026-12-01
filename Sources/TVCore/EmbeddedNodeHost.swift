@@ -139,7 +139,7 @@ public actor EmbeddedNodeHost {
         let digest = PluginChecksum.sha256(data)
         let pairs = bundleOriginLock.withLock { Array(bundleOrigins.values) }
         for pair in pairs where pair.bundleURL.host?.lowercased() == "sources.yingxia.invalid" {
-            guard let bytes = try? LocalSourceLibrary.data(at: pair.bundleURL), let bytes,
+            guard let bytes = try? LocalSourceLibrary.data(at: pair.bundleURL),
                   PluginChecksum.sha256(bytes) == digest else { continue }
             bundleOriginLock.withLock { contentAliases[identity.absoluteString] = pair }
             return pair
