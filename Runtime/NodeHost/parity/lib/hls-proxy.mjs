@@ -7,6 +7,19 @@ import { cleanHlsPlaylist } from './hls-cleaner.mjs';
 import { fetchScopedMedia, scopedMediaHeaders } from './media-cache.mjs';
 
 const httpUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value);
+// Build 77: a bundle's own live-route address (the ysp_live form) is a
+// stateless window spec: the worker re-resolves it on every request, so
+// it never expires the way a session snapshot does. Wrapping it in an
+// /hls/ snapshot only adds the snapshot's death modes (release, host
+// restart, LRU eviction, no re-resolve) plus a second fetch hop, so a
+// loopback live-route playlist passes through untouched, query included.
+const loopbackLiveRoute = value => {
+  try {
+    const url = new URL(value);
+    return (url.hostname === '127.0.0.1' || url.hostname === 'localhost')
+      && /^\/live\/[^/]+\/play\/[^/]+\/index\.m3u8$/.test(url.pathname);
+  } catch { return false; }
+};
 function isHls(quality, inferProxy) {
   if (quality.format === 'm3u8' || /\.m3u8(?:[?#]|$)/i.test(quality.url)) return true;
   if (!inferProxy || quality.format) return false;
@@ -61,7 +74,8 @@ export class HlsProxy {
         if (existing) existing.context.enabled = enabled;
         return quality;
       }
-      if ((!enabled && !forceProxy) || !httpUrl(quality.url) || !isHls(quality, !session.parse)) return quality;
+      if ((!enabled && !forceProxy) || !httpUrl(quality.url) || !isHls(quality, !session.parse)
+        || loopbackLiveRoute(quality.url)) return quality;
       const token = randomBytes(24).toString('hex');
       const context = { token, sessionId: session.id, headers: normalizeHeaders(quality.headers),
         resources: new Map(), windows: new Map(), controller: new AbortController(), enabled,
