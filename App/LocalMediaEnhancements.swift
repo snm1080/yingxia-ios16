@@ -553,7 +553,15 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         nativeManual = false; usesBuiltinSource = true; selectedCatalogSource = nil; catalog.sourceSelected()
         let ticket = catalog.selection.ticket
         if let live = descriptor.live {
-            var params = serviceParams; params["descriptor"] = live; params["baseURL"] = .string(descriptor.baseURL); params["enabled"] = .bool(catalog.enabled)
+            // Build 71: the live descriptor and its base can carry a
+            // canonical worker address (the descriptor is parsed from the
+            // canonicalized play result); the media service speaks only
+            // http, so both are made live again at this point of use,
+            // the same resolve-at-use the feed below and suppliedComments
+            // already had.
+            let liveTarget = await WorkerAddress.resolve(live, http: HTTPClient())
+            let baseTarget = await WorkerAddress.resolve(descriptor.baseURL, http: HTTPClient())
+            var params = serviceParams; params["descriptor"] = liveTarget; params["baseURL"] = .string(baseTarget); params["enabled"] = .bool(catalog.enabled)
             _ = try await MobileMediaServices.call("live.start", params)
             guard active == generation, catalog.selection.ticket == ticket else { throw CancellationError() }
             sourceRevision = UUID()
@@ -561,15 +569,33 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             rawLiveComments = []; comments = []; revision = UUID()
             liveEnabled = catalog.enabled; isLive = true; indexed = false; setStatus("正在连接实时弹幕")
         } else if let feed = descriptor.feed {
+            // Build 71: since build 69 the stored feed is the canonical
+            // form; the media service cannot fetch that scheme, so the
+            // feed is resolved at use first — the same resolve
+            // suppliedComments() applies on the direct playback path.
+            // Without it prepare failed for every episode and the flow's
+            // catch reported a danmaku failure the viewer could see was
+            // false (the direct path had already loaded the comments).
+            let target = await WorkerAddress.resolve(feed, http: HTTPClient())
             // Bilibili protobuf stays on the established native segmented loader.
-            if DanmakuSource.bilibiliCID(feed) != nil {
-                if let channel { DanmakuSource.register(channel.url, feed: feed, duration: nil) }
+            if DanmakuSource.bilibiliCID(target) != nil {
+                if let channel { DanmakuSource.register(channel.url, feed: target, duration: nil) }
                 setStatus("正在加载订阅弹幕", onScreen: false)
                 await catalog.nativeSourceReload?()
                 return
             }
-            let count = try await prepare(["url": .string(feed), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false)
-            announceContextMatch(count: count)
+            do {
+                let count = try await prepare(["url": .string(target), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false)
+                announceContextMatch(count: count)
+            } catch {
+                // This path's failures used to leave no trace anywhere:
+                // the banner in begin()'s catch was the only sign, and
+                // it read as a failure of the danmaku itself.
+                if !danmakuIsSuperseded(error) {
+                    Diagnostics.shared.record(.warning, "danmaku", "event=source-prepare-failed feed=\(feed) detail=\(danmakuFailureDetail(error))")
+                }
+                throw error
+            }
         }
     }
     func prepareFeed(_ address: String, headers: [String: String] = [:]) async throws {
@@ -771,7 +797,11 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
                     lastOffset = offset; revision = UUID(); sourceRevision = UUID()
                 }
                 if catalog.enabled != liveEnabled, let live = descriptor?.live {
-                    var input = serviceParams; input["descriptor"] = live; input["baseURL"] = .string(descriptor?.baseURL ?? ""); input["enabled"] = .bool(catalog.enabled)
+                    // Build 71: same resolve-at-use as useSource()'s live
+                    // branch — the descriptor and base may be canonical.
+                    let liveTarget = await WorkerAddress.resolve(live, http: HTTPClient())
+                    let baseTarget = await WorkerAddress.resolve(descriptor?.baseURL ?? "", http: HTTPClient())
+                    var input = serviceParams; input["descriptor"] = liveTarget; input["baseURL"] = .string(baseTarget); input["enabled"] = .bool(catalog.enabled)
                     _ = try await MobileMediaServices.call("live.start", input)
                     guard active == generation, catalog.selection.ticket == ticket else { return }
                     liveEnabled = catalog.enabled
