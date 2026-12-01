@@ -2756,7 +2756,12 @@ struct VideoDetailView: View {
     /// back its socket while the app was suspended; the page's details can be older than that, or cached.
     private func configCenterAddress() async -> URL? {
         let fresh = try? await client.detail(video.id)
-        return (fresh ?? detail).flatMap { ConfigCenter.page(of: $0, site: client.site) }
+        guard let page = (fresh ?? detail).flatMap({ ConfigCenter.page(of: $0, site: client.site) }) else { return nil }
+        // Build 70: the address a detail carries can be in canonical form (build 69 rewrote
+        // it at ingest) and the page is opened here, so it is resolved to the bundle's live
+        // address first — the same resolve-at-use as every other consumer. A raw address
+        // (a Wex plugin's, say) passes through unchanged when the host cannot place it.
+        return await WorkerAddress.resolve(page, http: client.http)
     }
     #endif
     /// TMDB's story when it has one, else the source's synopsis.

@@ -126,16 +126,26 @@ public struct NativeDanmakuCatalog: Sendable {
         try Task.checkCancellation()
         return result
     }
+    /// The bundle's website address as it listens now. A `catWebsite` answer crosses the
+    /// node funnel, which canonicalizes worker addresses (build 69); a page base is a
+    /// point of use, so it is resolved back to the live address first (build 70).
+    private static func liveWebsiteBase(_ website: [String: JSONValue]) async -> URL? {
+        guard let address = website["url"]?.string, let written = URL(string: address) else { return nil }
+        return await WorkerAddress.resolve(written, http: HTTPClient())
+    }
     /// Use the bundle's advertised danmaku page, with its currently listening loopback port.
     /// This stays in an in-app browser so the local source is not suspended behind Safari.
     public func configurationWebsite() async -> URL? {
         guard let binding,
               let config = try? await binding.request(["catConfig": "1"]),
               let website = try? await binding.request(["catWebsite": "1"]),
-              let address = website["url"]?.string, let base = URL(string: address) else { return nil }
+              let base = await Self.liveWebsiteBase(website) else { return nil }
         let video = config["video"]?.object ?? config["data"]?.object?["video"]?.object ?? [:]
-        guard let configured = video["danmuSearchUrl"]?.string,
-              let url = Self.configurationURL(configured, base: base) else { return nil }
+        guard let configuredRaw = video["danmuSearchUrl"]?.string else { return nil }
+        // The configured page address crossed the same funnel: a full loopback writing of
+        // it is canonical now, so it is resolved before it is rebased on the live base.
+        let configured = await WorkerAddress.resolve(configuredRaw, http: HTTPClient())
+        guard let url = Self.configurationURL(configured, base: base) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.setValue("1", forHTTPHeaderField: "x-yingxia-host")
         guard let data = try? await http.send(request), !Task.isCancelled, binding.isCurrent,
@@ -188,15 +198,18 @@ public struct NativeDanmakuCatalog: Sendable {
         let config = try? await binding.request(["catConfig": "1"])
         let video = config?["video"]?.object ?? config?["data"]?.object?["video"]?.object ?? [:]
         let identity = Self.subscriptionID(binding.client)
-        if let configured = video["danmuSearchUrl"]?.string,
+        if let configuredRaw = video["danmuSearchUrl"]?.string,
            let website = try? await binding.request(["catWebsite": "1"]),
-           let base = website["url"]?.string.flatMap({ URL(string: $0) }),
-           let url = Self.configurationURL(configured, base: base),
-           url.scheme == base.scheme, url.host == base.host, url.port == base.port,
-           ["/danmusearch", "/danmusearch/"].contains(url.path) {
-            sources.insert(NativeDanmakuCatalogSource(id: identity, name: "内置", address: nil,
-                publicCatalog: true, subscriptionID: identity, catalogRevision: binding.revision, enabled: builtinEnabled), at: 0)
-            return sources
+           let base = await Self.liveWebsiteBase(website) {
+            // As in `configurationWebsite`: both writings crossed the funnel (build 70).
+            let configured = await WorkerAddress.resolve(configuredRaw, http: HTTPClient())
+            if let url = Self.configurationURL(configured, base: base),
+               url.scheme == base.scheme, url.host == base.host, url.port == base.port,
+               ["/danmusearch", "/danmusearch/"].contains(url.path) {
+                sources.insert(NativeDanmakuCatalogSource(id: identity, name: "内置", address: nil,
+                    publicCatalog: true, subscriptionID: identity, catalogRevision: binding.revision, enabled: builtinEnabled), at: 0)
+                return sources
+            }
         }
         if let setting = try? await route("/website/danmu/setting") {
             if let code = setting["code"], ![0, 200].contains(code.int ?? -1) { return sources }

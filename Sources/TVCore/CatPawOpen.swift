@@ -8,10 +8,17 @@ import Foundation
 public enum CatPawOpen {
     /// The current bundle's website, including the port it acquired after returning from suspension.
     public static func configCenter(site: Site, origin: URL, jarURL: URL?) async -> URL? {
-        guard site.raw["catPawOpen"] != nil,
-              let answer = try? await CatalogClient(site: site, origin: origin, jarURL: jarURL).catPawRequest(["catWebsite": "1"]),
-              let address = answer["url"]?.string, let url = URL(string: address),
-              url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host() ?? ""),
+        guard site.raw["catPawOpen"] != nil else { return nil }
+        let client = CatalogClient(site: site, origin: origin, jarURL: jarURL)
+        guard let answer = try? await client.catPawRequest(["catWebsite": "1"]),
+              let address = answer["url"]?.string, let written = URL(string: address) else { return nil }
+        // Build 70: the answer crossed the node funnel, which canonicalizes worker addresses
+        // (build 69). The website is a page to open, not a stream to play, and this consumer
+        // never resolved it — the canonical form failed the checks below and the config
+        // center reported no content. It is resolved at this point of use, like every
+        // other consumer.
+        let url = await WorkerAddress.resolve(written, http: client.http)
+        guard url.scheme == "http", ["127.0.0.1", "localhost"].contains(url.host() ?? ""),
               url.port != nil, url.path == "/website" else { return nil }
         return url
     }
@@ -40,6 +47,13 @@ public enum CatPawOpen {
     public static func configCenter(of video: Video, site: Site) -> URL? {
         guard site.raw["catPawOpen"] != nil else { return nil }
         let text = video.synopsis + "\n" + video.remarks
+        // Build 70: since build 69 the synopsis can carry the address in canonical form
+        // (`yingxia-worker://<token>/website`) instead of the raw loopback writing. The
+        // canonical address is returned as written here; the page's point of use
+        // (`SitesView.configCenterAddress`) resolves it to the live address.
+        if let range = text.range(of: #"yingxia-worker://[0-9a-f]{32}(/[A-Za-z0-9._~%/?#&=+:@!$*,;-]*)?"#, options: [.regularExpression, .caseInsensitive]),
+           let url = URL(string: String(text[range])),
+           url.path.range(of: #"^/spider/[^/]+/[^/]+/proxy/"#, options: .regularExpression) == nil { return url }
         guard let range = text.range(of: #"http://(127\.0\.0\.1|localhost):[0-9]+(/[A-Za-z0-9._~%/?#&=+:@!$*,;-]*)?"#, options: .regularExpression),
               let url = URL(string: String(text[range])), !isMediaProxy(url) else { return nil }
         return url
