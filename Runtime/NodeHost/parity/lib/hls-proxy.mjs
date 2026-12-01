@@ -68,6 +68,14 @@ export class HlsProxy {
 
   prepare(session, { enabled = true, forceProxy = false, mediaCache, cacheOwner } = {}) {
     if (!session?.id || session.parse || !this.baseUrl()) return session;
+    // Build 77: live playback is never rewritten, whatever the address
+    // looks like. The split is the session's own type mark — both prepare
+    // RPCs set it from the caller's isLive — never the URL's shape: a live
+    // or live-replay address is a re-resolvable spec, and an /hls/
+    // snapshot only adds its death modes. Qualities pass through with
+    // their headers untouched. (The sniffed-manifest preparation in the
+    // media cache builds its session without the mark and is unaffected.)
+    const liveSession = session.isLive === true || session.request?.isLive === true;
     session.qualities = (session.qualities || []).map(quality => {
       if (quality.hlsAdClean) {
         const existing = this.lookup(quality.url);
@@ -75,7 +83,7 @@ export class HlsProxy {
         return quality;
       }
       if ((!enabled && !forceProxy) || !httpUrl(quality.url) || !isHls(quality, !session.parse)
-        || loopbackLiveRoute(quality.url)) return quality;
+        || liveSession || loopbackLiveRoute(quality.url)) return quality;
       const token = randomBytes(24).toString('hex');
       const context = { token, sessionId: session.id, headers: normalizeHeaders(quality.headers),
         resources: new Map(), windows: new Map(), controller: new AbortController(), enabled,
