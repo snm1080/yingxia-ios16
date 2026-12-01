@@ -57,6 +57,23 @@ struct CloudFilesView: View {
                                 }
                             }
                             #endif
+                            // Build 77: the removal dialog hangs on the row itself, bound to
+                            // this row's server. On iPad a confirmationDialog is a popover
+                            // anchored to the view it is attached to; attached to the whole
+                            // page it anchored to the screen's top centre and slid half off
+                            // the top edge, leaving its button unreachable.
+                            .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", server.name),
+                                                isPresented: Binding(get: { removing?.id == server.id }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+                                                    WithPerceptionTracking {
+                                    Button(L10n.text("Remove Server"), role: .destructive) {
+                                        if let removing {
+                                            do { try AListServers.remove(removing.id) } catch { self.error = error.localizedDescription }
+                                        }
+                                        removing = nil
+                                        reload()
+                                    }
+                                                    }
+                            }
                         }
                     }
                     Button { editing = AListServer(name: "", address: "") } label: {
@@ -71,18 +88,6 @@ struct CloudFilesView: View {
             .tabTitle(L10n.text("Cloud Files"))
             .onAppear(perform: reload)
             .filesModal(item: $editing) { perceptionArgument0 in WithPerceptionTracking { AListServerForm(server: perceptionArgument0, saved: reload) } }
-            .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", removing?.name ?? ""),
-                                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
-                                    WithPerceptionTracking {
-                    Button(L10n.text("Remove Server"), role: .destructive) {
-                        if let removing {
-                            do { try AListServers.remove(removing.id) } catch { self.error = error.localizedDescription }
-                        }
-                        removing = nil
-                        reload()
-                    }
-                                    }
-            }
         }
     }
 

@@ -19,21 +19,26 @@ struct CacheSettingsView: View {
                 SettingsGroup(footer: L10n.text("Clears artwork, episode lists, danmaku and address mappings. Playback history, subscriptions, pinned sources and skip settings are kept.")) {
                     SettingsActionRow(title: L10n.text(clearing ? "Clearing…" : "Clear local cache"), destructive: true) { confirmsClear = true }
                         .disabled(clearing).accessibilityIdentifier("cache.clear")
+                        // Build 77: the dialog hangs on the row itself. On iPad a
+                        // confirmationDialog is a popover anchored to the view it is
+                        // attached to; attached to the whole SettingsPage it anchored
+                        // to the screen's top centre and slid half off the top edge,
+                        // leaving its buttons unreachable.
+                        .confirmationDialog(L10n.text("Clear all local cached content?"), isPresented: $confirmsClear, titleVisibility: .visible) {
+                            WithPerceptionTracking {
+                                Button(L10n.text("Clear local cache"), role: .destructive) {
+                                    clearing = true
+                                    Task {
+                                        await Task.detached { MediaCache.shared.clear(); URLCache.shared.removeAllCachedResponses() }.value
+                                        summary = MediaCache.shared.summary(); clearing = false
+                                    }
+                                }.accessibilityIdentifier("cache.confirmClear")
+                                Button(L10n.text("Cancel"), role: .cancel) {}
+                            }
+                        }
                 }
             }
             .task { summary = await Task.detached { MediaCache.shared.summary() }.value }
-            .confirmationDialog(L10n.text("Clear all local cached content?"), isPresented: $confirmsClear, titleVisibility: .visible) {
-                WithPerceptionTracking {
-                    Button(L10n.text("Clear local cache"), role: .destructive) {
-                        clearing = true
-                        Task {
-                            await Task.detached { MediaCache.shared.clear(); URLCache.shared.removeAllCachedResponses() }.value
-                            summary = MediaCache.shared.summary(); clearing = false
-                        }
-                    }.accessibilityIdentifier("cache.confirmClear")
-                    Button(L10n.text("Cancel"), role: .cancel) {}
-                }
-            }
         }
     }
 }
