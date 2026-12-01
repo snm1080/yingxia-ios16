@@ -549,6 +549,15 @@ struct FavoritesView: View {
                             Spacer()
                             Button { confirmsClear = true } label: { Label("清空收藏", systemImage: "trash") }
                                 .controlButton().disabled(store.favorites.titleVideos.isEmpty)
+                                // Build 77: the dialog hangs on the button itself. On iPad a
+                                // confirmationDialog is a popover anchored to the view it is
+                                // attached to; attached to the whole ScrollView it anchored
+                                // to the screen's top centre and slid half off the top edge,
+                                // leaving its buttons unreachable.
+                                .confirmationDialog("清空收藏？", isPresented: $confirmsClear, titleVisibility: .visible) {
+                                    Button("清空收藏", role: .destructive) { store.favorites.clearTitles() }
+                                    Button("取消", role: .cancel) {}
+                                }
                         }
                         Text("喜欢的故事，随时回来看看。").font(.system(size: 17)).foregroundStyle(.secondary)
                         if let error = store.favorites.persistenceError { StatusNotice(text: L10n.text("Unable to save favorites: %@", error)) }
@@ -579,10 +588,6 @@ struct FavoritesView: View {
                     }.pageContainer()
                 }
             }.screenBackdrop().tabTitle(AppSection.favorites.title)
-            .confirmationDialog("清空收藏？", isPresented: $confirmsClear, titleVisibility: .visible) {
-                Button("清空收藏", role: .destructive) { store.favorites.clearTitles() }
-                Button("取消", role: .cancel) {}
-            }
         }
     }
 }
