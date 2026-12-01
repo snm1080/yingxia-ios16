@@ -79,6 +79,11 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     @PerceptionIgnored private var indexed = false
     @PerceptionIgnored private var nativeManual = false
     @PerceptionIgnored private var usesBuiltinSource = false
+    /// Build 71: the playing source's own feed already delivered comments
+    /// for this media, by either path (the direct fetch reporting through
+    /// sourceLoaded, or this stack's own prepare). A re-fetch that fails
+    /// behind that success must not present a failure for it.
+    @PerceptionIgnored private var sourceDelivered = false
     @PerceptionIgnored private var selectedCatalogSource: NativeDanmakuCatalogSource?
     @PerceptionIgnored private var pendingCatalogSelection: (source: NativeDanmakuCatalogSource, previous: DanmakuTrackSelection)?
     @PerceptionIgnored private var builtinEnabled = LocalDanmakuPreferences.builtinEnabled()
@@ -177,6 +182,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     }
     func sourceLoaded(count: Int) {
         guard !catalog.selection.hasExplicitChoice else { return }
+        if count > 0 { sourceDelivered = true }
         setStatus(count > 0 ? "已加载订阅弹幕 · \(count) 条" : "订阅没有返回弹幕",
                   kind: count > 0 ? .success : .information, onScreen: false)
         announceContextMatch(count: count)
@@ -256,8 +262,17 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
                 else { await self.matchCatalogAutomatically() }
             } catch {
                 if active == self.generation, !Task.isCancelled, !danmakuIsSuperseded(error) {
-                    self.setStatus("弹幕服务暂不可用，可在弹幕面板重试", kind: .warning, onScreen: false)
-                    self.showMatchBanner("弹幕加载失败", kind: .warning)
+                    if self.sourceDelivered {
+                        // Build 71: this media's danmaku already loaded
+                        // from the source feed; whatever just failed is a
+                        // re-fetch behind that success, and presenting a
+                        // danmaku failure for it would be false. The
+                        // failing path keeps its own diagnostics record.
+                        Diagnostics.shared.record(.info, "danmaku", "event=load-failure-suppressed reason=source-already-loaded")
+                    } else {
+                        self.setStatus("弹幕服务暂不可用，可在弹幕面板重试", kind: .warning, onScreen: false)
+                        self.showMatchBanner("弹幕加载失败", kind: .warning)
+                    }
                 } else { superseded = true }
             }
             if superseded || active != self.generation || Task.isCancelled {
@@ -523,6 +538,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         generation = UUID(); loading?.cancel(); loading = nil; ready = false; indexed = false
         comments = []; revision = UUID(); sourceRevision = UUID(); isLive = false; nativeManual = false; descriptor = nil; busy = false
         usesBuiltinSource = false; selectedCatalogSource = nil; pendingCatalogSelection = nil; builtinEnabled = LocalDanmakuPreferences.builtinEnabled()
+        sourceDelivered = false
         lastWindow = -1000; lastPosition = -1; timelineVersion = 0
         lastTimelineRevision = -1; lastSampleWall = 0; liveSequence = 0; rawLiveComments = []; status = ""; notice = nil
         matchBanner = nil; rememberedTitle = nil
@@ -586,6 +602,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             }
             do {
                 let count = try await prepare(["url": .string(target), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false)
+                if count > 0 { sourceDelivered = true }
                 announceContextMatch(count: count)
             } catch {
                 // This path's failures used to leave no trace anywhere:
@@ -739,7 +756,11 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
                 if manual { catalog.selection.select(.cleared) }
                 else { catalog.selection = previousSelection }
                 selectedCatalogSource = nil; usesBuiltinSource = false; pendingCatalogSelection = nil
-                if !danmakuIsSuperseded(error) { setStatus("弹幕加载失败，可在弹幕面板重试", kind: .warning, onScreen: manual && source == nil) }
+                // Build 71: an automatic source load failing after the
+                // feed already delivered leaves the success status in
+                // place; a first failure (nothing delivered yet) and any
+                // manual load keep the failure wording.
+                if !danmakuIsSuperseded(error), !(!manual && builtin && sourceDelivered) { setStatus("弹幕加载失败，可在弹幕面板重试", kind: .warning, onScreen: manual && source == nil) }
             }
             throw error
         }
