@@ -98,11 +98,20 @@ struct LocalSitePosterCard: View {
     private var badges: SourcePosterBadges {
         SourcePosterBadges(year: video.year, category: video.category, remarks: video.remarks)
     }
+    /// The presentation gate only passes http(s) addresses, but a worker's
+    /// own artwork (a live spider's channel logos among them) arrives in
+    /// canonical form since build 69 — the gate nilled it, the card got a
+    /// nil poster, and no fetch was ever attempted or recorded. A canonical
+    /// poster goes to the loader as it stands; it resolves at fetch.
+    private var displayPoster: URL? {
+        PosterPresentation.imageURL(video.poster, excluding: [video.id])
+            ?? video.poster.flatMap { WorkerAddress.isCanonical($0) ? $0 : nil }
+    }
     var body: some View {
         WithPerceptionTracking {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(landscape ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
-                    .overlay { PosterImage(url: PosterPresentation.imageURL(video.poster, excluding: [video.id]), headers: video.posterHeaders) }
+                    .overlay { PosterImage(url: displayPoster, headers: video.posterHeaders) }
                     .overlay(alignment: .topLeading) { badgeRow(Array(badges.top.prefix(2))) }
                     .overlay(alignment: .bottomLeading) {
                         badgeRow(Array(badges.bottom.prefix(3)))

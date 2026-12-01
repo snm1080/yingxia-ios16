@@ -44,6 +44,12 @@ public actor EmbeddedNodeHost {
     }
     private static let bundleOriginLock = NSLock()
     nonisolated(unsafe) private static var bundleOrigins: [String: BundleOrigin] = [:]
+    /// Build 73: aliases learned by content match in `bundleBase` (an
+    /// outside bundle address proven to serve the very bytes a registered
+    /// library bundle holds). Kept apart from `bundleOrigins` so the
+    /// wholesale rebuild in `configureBundleOrigins` cannot unlearn them
+    /// mid-session; a rebuild never changes what bytes a record holds.
+    nonisolated(unsafe) private static var contentAliases: [String: BundleOrigin] = [:]
 
     /// Records which (bundle, origin) pair each added subscription's
     /// CatPawOpen bundle runs under. A bundle claimed by two subscriptions
@@ -108,7 +114,37 @@ public actor EmbeddedNodeHost {
     }
 
     private static func registeredBundle(for bundle: URL) -> BundleOrigin? {
-        bundleOriginLock.withLock { bundleOrigins[bundle.absoluteString] }
+        bundleOriginLock.withLock { bundleOrigins[bundle.absoluteString] ?? contentAliases[bundle.absoluteString] }
+    }
+
+    /// Build 73: the pair whose library-held bundle serves the same bytes
+    /// as the script at `identity`, or nil. A live entry names its bundle
+    /// by the outside address its subscription was shared with; a bundle
+    /// imported into the local library from a file or a ZIP leaves no
+    /// trace of that address in its record (its recorded inputs are file
+    /// addresses, or none), so no alias registration can ever produce the
+    /// key — the registry in build 72 held the bundle's own document (its
+    /// asset address) and the entry's document (a lives-only subscription
+    /// with no sites, hence no pair of its own), and the two never met.
+    /// Content is the one bridge that survives every import route: fetch
+    /// the named script once, compare its digest against the bytes each
+    /// registered library bundle holds, and alias the identity to the
+    /// matching pair for the rest of the session. Only library pairs are
+    /// candidates — a remote subscription's bundle answers to its own
+    /// address already, so a miss there is a genuinely different bundle.
+    private static func contentMatchedBundle(for identity: URL, http: HTTPClient) async -> BundleOrigin? {
+        guard ["http", "https"].contains(identity.scheme?.lowercased() ?? ""),
+              identity.host?.lowercased() != "sources.yingxia.invalid",
+              let (data, _) = try? await http.get(identity), !data.isEmpty else { return nil }
+        let digest = PluginChecksum.sha256(data)
+        let pairs = bundleOriginLock.withLock { Array(bundleOrigins.values) }
+        for pair in pairs where pair.bundleURL.host?.lowercased() == "sources.yingxia.invalid" {
+            guard let bytes = try? LocalSourceLibrary.data(at: pair.bundleURL), let bytes,
+                  PluginChecksum.sha256(bytes) == digest else { continue }
+            bundleOriginLock.withLock { contentAliases[identity.absoluteString] = pair }
+            return pair
+        }
+        return nil
     }
 
     /// The script a bundle address names: its checksum file (`…/index.js.md5`)
@@ -265,10 +301,11 @@ public actor EmbeddedNodeHost {
     /// blank-profile copy of the bundle (no panel-added spiders, no `/live`
     /// routes), so the identity is first resolved through the added
     /// subscriptions (`configureBundleOrigins`, alias keys included) and the
-    /// wake-up goes out under the registered pair itself; only an identity
-    /// no added subscription claims falls back to naming itself as its
-    /// origin, as before. Nil when Node can't say; the caller keeps its
-    /// written address.
+    /// wake-up goes out under the registered pair itself; an identity no
+    /// subscription claims by name is then tried by content against the
+    /// library-held bundles (build 73), and only an identity that matches
+    /// nothing falls back to naming itself as its origin, as before. Nil
+    /// when Node can't say; the caller keeps its written address.
     public func bundleBase(addedAddress: URL, http: HTTPClient) async -> URL? {
         guard Self.available else { return nil }
         // The added address may name the checksum file; the bundle is the script it checks.
@@ -283,6 +320,14 @@ public actor EmbeddedNodeHost {
             bundleURL = registered.bundleURL
             origin = registered.origin
             Diagnostics.shared.record(.info, "live", "bundle base for \(identity.absoluteString) resolved via registered bundle \(registered.bundleURL.absoluteString) @ \(registered.origin.absoluteString)")
+        } else if let matched = await Self.contentMatchedBundle(for: identity, http: http) {
+            // Build 73: no subscription claims the identity by name, but
+            // the script it serves is byte-identical to a library bundle's
+            // — the entry names the same bundle by its outside address.
+            // Wake that bundle's own worker, under its registered pair.
+            bundleURL = matched.bundleURL
+            origin = matched.origin
+            Diagnostics.shared.record(.info, "live", "bundle base for \(identity.absoluteString) matched a library bundle by content; resolved via registered bundle \(matched.bundleURL.absoluteString) @ \(matched.origin.absoluteString)")
         } else {
             bundleURL = identity
             origin = addedAddress
