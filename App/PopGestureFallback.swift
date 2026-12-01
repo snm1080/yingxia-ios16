@@ -78,7 +78,11 @@ enum PopGestureFallback {
     /// The left-edge strip a touch sequence must start inside for the
     /// gesture to consider it at all; anything wider is a page gesture,
     /// failed at `touchesBegan` so it never competes with scrolling.
-    private static let edgeWidth: CGFloat = 32
+    /// Build 76: widened from 32 — on the iPad a natural back-swipe often
+    /// starts a little in from the bezel, and the export showed every
+    /// miss was a start in the 33–120pt band, never a wedged or
+    /// misjudged in-strip sequence.
+    private static let edgeWidth: CGFloat = 48
 
     static func installInActiveScene() {
         guard let scene = UIApplication.shared.appWindowScene else {

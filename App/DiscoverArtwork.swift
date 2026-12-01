@@ -45,7 +45,16 @@ actor DiscoverPainter {
     }
 
     private func render(_ url: URL, headers: [String: String], soft: Bool) async -> DiscoverPaint? {
-        var request = URLRequest(url: url)
+        // Build 76: a worker's own artwork (a live spider's channel logos
+        // among them) reaches the painter in canonical form, and URLSession
+        // cannot open that scheme — every such paint came back nil and the
+        // detail hero stayed black, while the same poster rendered on the
+        // cards, whose loader resolves at fetch. Resolve at fetch here too,
+        // under the caller's canonical cache key, so one paint keeps working
+        // across worker generations the way the poster cache's does. Any
+        // other address is returned untouched, as before.
+        let target = await WorkerAddress.resolve(url, http: HTTPClient())
+        var request = URLRequest(url: target)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -55,7 +64,14 @@ actor DiscoverPainter {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1600,
                 kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary) else { return nil }
+              ] as CFDictionary) else {
+            // A worker-served paint failure leaves a record, like the
+            // poster loader's since build 72; remote artwork stays silent.
+            if WorkerAddress.isCanonical(url) || WorkerAddress.isLoopbackWorker(url) {
+                Diagnostics.shared.record(.warning, "artwork", "event=paint-failed url=\(url.absoluteString) target=\(target.absoluteString)")
+            }
+            return nil
+        }
         let rgb = palette(decoded)
         let image = CIImage(cgImage: decoded)
         let rect = image.extent
