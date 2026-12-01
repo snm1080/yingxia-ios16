@@ -172,11 +172,15 @@ extension HTTPClient {
     }
     /// Decode the fetched bytes once, retaining the final origin for relative URLs.
     func subscriptionImport(_ data: Data, origin finalURL: URL, requestedURL url: URL) async throws -> SubscriptionImport {
-        if let bundle = CatPawOpen.bundle(data, at: finalURL) { return .subscription(try await CatPawOpen.subscription(bundle: bundle, origin: finalURL, http: self)) }
+        // Build 72: canonicalize live addresses on import too, as the
+        // fetch/update path (HTTPClient.subscription) already does — an
+        // imported document should not have to wait for a later reload
+        // through a canonicalizing path to shed its written ports.
+        if let bundle = CatPawOpen.bundle(data, at: finalURL) { return .subscription(try await CatPawOpen.subscription(bundle: bundle, origin: finalURL, http: self).canonicalizingLiveAddresses()) }
         if let count = MangaSources.listedCount(data) { return .comicSources(count) }
         if let servers = AListServer.list(from: data) { return .alist(servers) }
         if let entries = Subscription.directory(data, origin: finalURL) { return .directory(entries) }
-        do { return .subscription(try await Subscription.parse(data, origin: finalURL).sniffingScripts(http: self)) }
+        do { return .subscription(try await Subscription.parse(data, origin: finalURL).sniffingScripts(http: self).canonicalizingLiveAddresses()) }
         catch {
             // An AList server answers its address with its web page.
             if let server = await AList.probe(url, session: session) { return .alist([server]) }

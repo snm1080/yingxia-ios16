@@ -34,7 +34,10 @@ public actor EmbeddedNodeHost {
     /// therefore also hands over each local record's original input
     /// addresses (`localRecordInputs`, keyed by the document's origin), and
     /// every `.js` / `.js.md5` among them is registered as an alias key for
-    /// the same pair.
+    /// the same pair. Build 72 adds the name a live entry itself declares
+    /// (`LiveSource.bundle`, from the bundle's configuration) as a further
+    /// alias — the only outside name that survives a file/ZIP import,
+    /// whose recorded inputs are file addresses, not the outside one.
     private struct BundleOrigin {
         var bundleURL: URL
         var origin: URL
@@ -51,6 +54,7 @@ public actor EmbeddedNodeHost {
     /// to.
     public static func configureBundleOrigins(_ subscriptions: [Subscription], localRecordInputs: [URL: [URL]] = [:]) {
         var map: [String: BundleOrigin] = [:]
+        var pairs: [(document: Subscription, pair: BundleOrigin)] = []
         for document in subscriptions {
             var pair: BundleOrigin?
             for site in document.sites where site.raw["catPawOpen"] != nil {
@@ -61,11 +65,34 @@ public actor EmbeddedNodeHost {
                 if map[key] == nil { map[key] = resolved }
             }
             guard let pair else { continue }
+            pairs.append((document, pair))
             for input in localRecordInputs[document.origin] ?? [] {
                 let path = input.path.lowercased()
                 guard path.hasSuffix(".js") || path.hasSuffix(".js.md5") else { continue }
                 let alias = bundleScriptURL(input).absoluteString
                 if map[alias] == nil { map[alias] = pair }
+            }
+        }
+        // Build 72, a second pass: the identities a document's live
+        // entries declare for their bundle (`LiveSource.bundle` — the
+        // address that bundle's subscription was added with, written
+        // into the bundle's own configuration). A live entry names its
+        // bundle by that outside address, which for a library-held
+        // bundle is none of the names above: not the record's asset
+        // address, and not an original input either when the record was
+        // imported from a file or a ZIP (its inputs are file addresses
+        // then, and no alias is registered for it — the wake-up then
+        // missed the registry entirely and named a blank-profile copy
+        // of the bundle, whose server has no `/live` routes). The
+        // declaration in the configuration is the one name that
+        // survives every import route, so it is registered as an alias
+        // for the same pair — in a second pass, after every primary and
+        // input registration, so it never displaces one.
+        for (document, pair) in pairs {
+            for live in document.lives {
+                guard let declared = live.bundle, let bundle = URL(string: declared) else { continue }
+                let key = bundleScriptURL(bundle).absoluteString
+                if map[key] == nil { map[key] = pair }
             }
         }
         bundleOriginLock.withLock { bundleOrigins = map }

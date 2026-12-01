@@ -496,19 +496,42 @@ private struct TVGuideCategoryStyle: ButtonStyle {
 /// address relocated), with the written address as the fallback the
 /// loader starts from. Declared outside the tvOS guide block above:
 /// the iOS channel card (ChannelLogo) uses it too.
+///
+/// Build 72: the load itself rides the poster loader instead of a
+/// one-shot AsyncImage. The poster loader resolves at fetch (the same
+/// resolve this view used to do by hand), caches under the address's
+/// port-free key, and — unlike AsyncImage — a failed first attempt
+/// earns one retry here, re-resolving against a worker that may have
+/// been woken since the card first rendered; the failure is also
+/// recorded, where AsyncImage failed in silence and no diagnostics
+/// export ever showed a logo attempt. (Build 71's export: a full grid
+/// of placeholder logos and not one record of any of them.)
 private struct ResolvingLogoImage<Content: View>: View {
     let url: URL
     @ViewBuilder let content: (Image) -> Content
-    @State private var target: URL?
+    @State private var bitmap: PosterBitmap?
     var body: some View {
-        AsyncImage(url: target ?? url) { phase in
-            WithPerceptionTracking {
-                if let image = phase.image { content(image) }
+        ZStack {
+            if let bitmap { content(Image(decorative: bitmap.image, scale: 1)) }
+        }
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        let resource = PosterResource(url: url, headers: [:])
+        if let cached = PosterLoader.cached(resource) { bitmap = cached; return }
+        var failure: Error?
+        for _ in 1...2 {
+            do {
+                bitmap = try await PosterLoader.shared.load(resource)
+                return
+            } catch {
+                if Task.isCancelled || error is CancellationError { return }
+                failure = error
             }
         }
-        .task(id: url) {
-            let resolved = await WorkerAddress.resolve(url, http: HTTPClient())
-            if resolved != url { target = resolved }
+        if let failure {
+            Diagnostics.shared.record(.warning, "live", "event=logo-failed url=\(url.absoluteString) error=\(failure.localizedDescription)")
         }
     }
 }

@@ -43,7 +43,17 @@ public struct PreparedLocalSources: Sendable {
     public func subscriptions(http: HTTPClient) async throws -> [Subscription] {
         try await records.asyncMap { record in
             if record.format == "bundle" {
-                return try await CatPawOpen.subscription(bundle: record.asset("index.js"), origin: record.address, http: http)
+                // Build 72: canonicalize live addresses here too. Every
+                // other document factory does (the remote fetch in
+                // HTTPClient, the saved-copy decodes in the store); this
+                // one didn't, so a library-held bundle's live entries
+                // kept their written form — a dead worker port and the
+                // outside bundle address — for as long as the record
+                // lived, and the live page's wake-up had to start from
+                // both. The library document is the one a refresh (and
+                // every relaunch's restore) ends up serving, so the gap
+                // outlived the copies the other paths had repaired.
+                return try await CatPawOpen.subscription(bundle: record.asset("index.js"), origin: record.address, http: http).canonicalizingLiveAddresses()
             }
             if record.format == "python", let entry = record.entry {
                 let api = record.asset(entry).absoluteString
@@ -52,7 +62,7 @@ public struct PreparedLocalSources: Sendable {
                 return Subscription(origin: record.address, importedAt: record.updatedAt, sites: [site], lives: [], raw: ["sites": .array([.object(raw)])])
             }
             let bytes = try Data(contentsOf: record.directory(in: directory).appendingPathComponent("subscription.json"))
-            return try await Subscription.parse(bytes, origin: record.asset("subscription.json")).sniffingScripts(http: http)
+            return try await Subscription.parse(bytes, origin: record.asset("subscription.json")).sniffingScripts(http: http).canonicalizingLiveAddresses()
         }
     }
 }
