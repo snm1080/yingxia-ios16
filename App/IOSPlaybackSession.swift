@@ -888,7 +888,18 @@ import TVCore
     /// fire below and by `stop()`.
     private func noteInstantDeath(at deathSpot: Double) -> Double? {
         let landed = liveReresolveSkipSpot + liveReresolveSkipOffset
-        if liveReresolveSkipSpot > 0, abs(deathSpot - landed) <= Self.liveSpotTolerance {
+        // Build 75: a death at the spot itself counts as the same
+        // spot, not only a death where the last skip landed. An
+        // inheriting intent resumes at the banked position — the
+        // spot — because the skip only lands when a fire applies
+        // it, so the death that should advance the ladder still
+        // reports from the spot; counting only landings reset the
+        // count on every other death and the ladder oscillated
+        // (build 74's export: two skips at the same spot, both
+        // step=10 — the 20/40 steps were never reached).
+        if liveReresolveSkipSpot > 0,
+           abs(deathSpot - liveReresolveSkipSpot) <= Self.liveSpotTolerance
+            || abs(deathSpot - landed) <= Self.liveSpotTolerance {
             liveReresolveSpotDeaths += 1
         } else {
             liveReresolveSkipSpot = deathSpot
@@ -961,6 +972,11 @@ import TVCore
         // bookkeeping below only concerns replay deaths.
         let asLive = rescueAsLive
         var resumeOverride: Double?
+        /// Build 75: this pass registered an instant death (the
+        /// poison-spot judgement below, or the instant-death re-arm
+        /// further down). It qualifies the fire on its own — see
+        /// the guard.
+        var registeredInstantDeath = false
         // Build 68: the poison spot. A death within the instant-
         // death window of the position a recovery resumed from —
         // or, in an intent that has not recovered yet, of the
@@ -977,13 +993,17 @@ import TVCore
                       liveReresolveSpends > 0, position - start < Self.liveReresolveInstantDeathSeconds {
                 deathSpot = start
             }
-            if let deathSpot { resumeOverride = noteInstantDeath(at: deathSpot) }
+            if let deathSpot {
+                registeredInstantDeath = true
+                resumeOverride = noteInstantDeath(at: deathSpot)
+            }
         }
         if liveReresolveUsed, let base = liveReresolveRecoveryBase {
             let played = position - base
             if !asLive, played < Self.liveReresolveInstantDeathSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
                 liveReresolveUsed = false
                 liveReresolveRecoveryBase = nil
+                registeredInstantDeath = true
                 if resumeOverride == nil { resumeOverride = max(position, base) }
                 Diagnostics.shared.record(.info, "player", "auto re-resolve instant death played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
             } else if played >= Self.liveReresolveReArmSeconds, liveReresolveSpends < Self.liveReresolveSpendCap {
@@ -995,7 +1015,36 @@ import TVCore
                 Diagnostics.shared.record(.info, "player", "auto re-resolve re-armed played=\(played) spends=\(liveReresolveSpends)/\(Self.liveReresolveSpendCap)")
             }
         }
-        guard engine.hasPresentedPicture, !liveReresolveUsed, liveRouteArmed,
+        // Build 75: two qualifications stand beside the picture
+        // gate, because the gate is per-open — the engine resets
+        // `hasPresentedPicture` at every shutdown, so any death in
+        // a fresh open is unpictured by construction, and the
+        // deaths that matter most here are exactly those: a
+        // recovery's stillborn reopen and an inheriting intent's
+        // first open (a registered instant death, above), and a
+        // live play that never opened at all. Build 74's export
+        // shows both refused: the replay re-arm logged its
+        // instant death and then never fired (spends frozen at
+        // 4/6, the skip target computed and discarded), and the
+        // live nxws open failure armed on every attempt and
+        // never fired, leaving the manual tap as the only fresh
+        // re-resolve. The spend cap remains the bound in both
+        // cases — a replay target's fires are counted in its
+        // ledger, and a live open failure fires once
+        // (`liveReresolveUsed` is not re-armed for an unpictured
+        // live death — the re-arm branches above are build 65's
+        // pictured rules, unchanged).
+        //
+        // The live qualification also requires the session's own
+        // recovery to have spent its reopen: the failure chain
+        // reaches here only after `recoverPlayback` has had its
+        // chance in this intent (see `finished`), and its attempt
+        // count is the record of that — a first-open failure the
+        // generic recovery never ran against (its decoder
+        // branches skip unpictured plays) keeps today's terminal.
+        let liveOpenFailure = asLive && recoveryAttempts > 0
+        guard engine.hasPresentedPicture || registeredInstantDeath || liveOpenFailure,
+              !liveReresolveUsed, liveRouteArmed,
               let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
         liveReresolveSpends += 1
