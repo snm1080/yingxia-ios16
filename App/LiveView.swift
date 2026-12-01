@@ -552,13 +552,28 @@ struct FavoritesView: View {
                         }
                         Text("喜欢的故事，随时回来看看。").font(.system(size: 17)).foregroundStyle(.secondary)
                         if let error = store.favorites.persistenceError { StatusNotice(text: L10n.text("Unable to save favorites: %@", error)) }
-                        if store.favorites.titleVideos.isEmpty {
+                        if store.favorites.titleVideos.isEmpty && store.favorites.liveChannels.isEmpty {
                             EmptyPage(symbol: AppSection.favorites.icon, title: "把喜欢的内容留在这里",
                                       message: "在影片详情页点击收藏，就能随时找到它。",
                                       action: "浏览站点", actionSymbol: AppSection.sites.icon, perform: { store.section = .sites })
                         } else {
-                            LazyVGrid(columns: Layout.posterColumns, spacing: Layout.gridRowSpacing) {
-                                ForEach(store.favorites.titleVideos, id: \.self) { video in WithPerceptionTracking { FavoriteFilmCard(video: video) } }
+                            if !store.favorites.titleVideos.isEmpty {
+                                LazyVGrid(columns: Layout.posterColumns, spacing: Layout.gridRowSpacing) {
+                                    ForEach(store.favorites.titleVideos, id: \.self) { video in WithPerceptionTracking { FavoriteFilmCard(video: video) } }
+                                }
+                            }
+                            if !store.favorites.liveChannels.isEmpty {
+                                VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+                                    SectionHeader(title: "直播 · \(store.favorites.liveChannels.count) 个频道")
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.cardMin), spacing: 12)], spacing: 12) {
+                                        ForEach(store.favorites.liveChannels) { channel in
+                                            WithPerceptionTracking {
+                                                ChannelCard(channel: channel)
+                                                    .favoriteMenu(.live(channel), name: channel.name)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }.pageContainer()
