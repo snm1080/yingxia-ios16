@@ -160,7 +160,21 @@ actor PosterLoader {
             // port-free cache key, so one stored poster keeps working
             // across worker generations.
             let target = await WorkerAddress.resolve(resource.url, http: HTTPClient())
-            data = try await TMDBServiceSettings.posterData(for: target, headers: resource.headers, session: PosterLoader.session)
+            do {
+                data = try await TMDBServiceSettings.posterData(for: target, headers: resource.headers, session: PosterLoader.session)
+            } catch {
+                // Build 72: a worker-served artwork failure (a live
+                // entry's channel logos among them) leaves a record —
+                // this fetch used to fail in silence on every loader
+                // path, so a grid of placeholder logos produced not one
+                // line in any diagnostics export. Remote artwork is not
+                // recorded: its failures are the open internet's, not
+                // the worker-address system's.
+                if WorkerAddress.isCanonical(resource.url) || WorkerAddress.isLoopbackWorker(resource.url) {
+                    Diagnostics.shared.record(.warning, "artwork", "event=fetch-failed url=\(resource.url.absoluteString) target=\(target.absoluteString) error=\(error.localizedDescription)")
+                }
+                throw error
+            }
         }
         try Task.checkCancellation()
         guard revision == disk.revision else { throw CancellationError() }
