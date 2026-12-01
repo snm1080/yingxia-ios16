@@ -67,7 +67,12 @@ public extension MediaDanmakuDescriptor {
             return nil
         }
         guard let parsed = try? CatalogDanmakuParser.parse(data), !parsed.isEmpty else {
-            Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=unusable bytes=\(data.count)")
+            // The fetch answered; the body simply holds no usable
+            // comments (a live channel whose danmaku proxy returns an
+            // empty stub). That is "no danmaku", not a failure, and the
+            // record says so - supplied-feed-failed is reserved for the
+            // network and HTTP failures above.
+            Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-empty feed=\(feed) bytes=\(data.count)")
             return nil
         }
         Diagnostics.shared.record(.info, "danmaku", "event=supplied-feed feed=\(feed) comments=\(parsed.count) bytes=\(data.count)")

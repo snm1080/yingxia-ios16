@@ -335,13 +335,20 @@ export class MobileServices {
           comments = parseDanmaku(text);
         } catch (error) {
           // parseDanmaku throws DANMAKU_EMPTY for a well-formed document
-          // that simply contains no comments. At this call site that is a
-          // legitimate answer - "this episode has no danmaku" - not a
-          // fetch failure, so let it through as an empty list and return
-          // count 0 below. The parser itself keeps throwing: its other
-          // caller (cache/file loading) treats an empty document as
-          // unusable there. Genuine format errors still throw.
-          if (error?.code !== 'DANMAKU_EMPTY') throw error;
+          // that simply contains no comments, and DANMAKU_FORMAT for a
+          // fetched body that holds no recognizable danmaku at all - a
+          // live channel's danmaku proxy answering a small status stub
+          // is the standing example. At this call site both are a
+          // legitimate answer - "this one has no danmaku" - not a fetch
+          // failure, so let them through as an empty list and return
+          // count 0 below; the viewer's banner for a failed load must
+          // not fire for a channel that simply has no comments. The
+          // parser itself keeps throwing: its other caller (cache/file
+          // loading) treats an empty document as unusable there. Fetch
+          // failures above still throw, and so do the parser's genuine
+          // misconfiguration signals (DANMAKU_HTML: the address answered
+          // a web page; DANMAKU_LIMIT: over the comment cap).
+          if (error?.code !== 'DANMAKU_EMPTY' && error?.code !== 'DANMAKU_FORMAT') throw error;
           comments = [];
         }
         signal?.throwIfAborted(); if (this.session !== session || revision !== this.danmakuRevision) throw new Error('播放媒体或弹幕选择已改变');
