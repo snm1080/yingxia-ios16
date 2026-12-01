@@ -226,7 +226,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     @PerceptionIgnored private var pendingSeek: SeekRequest?
 
     func open(url: URL, headers: [String: String], mediaID: String, format: String? = nil,
-              discPlaylist: Int? = nil, startTime: Double = 0, isLive: Bool = false,
+              discPlaylist: Int? = nil, startTime: Double = 0, isLive: Bool = false, liveStreaming: Bool = false,
               audioURL: URL? = nil, audioHeaders: [String: String] = [:],
               cacheIOURL: URL? = nil, audioCacheIOURL: URL? = nil, selections: KSPlaybackSelections? = nil) {
         shutdown()
@@ -252,6 +252,14 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         options.isSeekedAutoPlay = false
         options.registerRemoteControll = false
         options.preferredForwardBufferDuration = isLive ? 1 : 5
+        // Build 78: light KSPlayer's live tolerance suite (CORRUPT packet
+        // drop + flush + wait-for-keyframe, the INVALIDDATA resync budget,
+        // VT corrupt-skip) for live and replay-window sessions — the live
+        // family build 77's passthrough keys on. The suite is gated on
+        // this flag in the decode layer and was never switched on. VOD
+        // sessions never set it: their decode errors stay fatal and
+        // their EOF/seek behaviour is unchanged.
+        options.isLiveStreaming = isLive || liveStreaming
         options.isSecondOpen = true
         options.maxBufferDuration = 45
         // Native workers enter these callbacks before they can hop to the UI.
