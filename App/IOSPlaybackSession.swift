@@ -643,20 +643,18 @@ import TVCore
         let descriptor = channel.playback
         steps = ["正在连接视频", "等待第一帧画面"]
         Diagnostics.shared.record(.info, "player.startup", "stage=prepared elapsed=\(Date().timeIntervalSince(preparationStarted)) live=\(isLive) format=\(descriptor?.format ?? "")")
-        // Build 78: the live family for KSPlayer's tolerance suite —
-        // the session's live marker, or a worker /live route (live form
-        // and replay windows alike, from any entry point, history
-        // included; build 77's passthrough keys on the same family).
-        // The class label reuses build 68's form determination: a route
-        // session in live-edge form is "live", a past window is
-        // "replay", everything else is "vod" and never lights the suite.
+        // Build 79: probe-only live-family classification — the session's
+        // live marker, or a worker /live route (live form and replay
+        // windows alike, from any entry point, history included; the
+        // predicates are build 68/77 code). This value gates ONLY the
+        // diagnostic packet probe (KSOptions.packetProbeEnabled); build
+        // 78's isLiveStreaming lighting is reverted in full, so nothing
+        // here touches decode/EOF/read behaviour — that stays build 77's.
         let liveRouteSession = Self.isWorkerLiveRoute(channel.url)
             || (prepared.backingURL.map(Self.isWorkerLiveRoute) ?? false)
-        let liveStreamingClass = isLive ? "live" : (liveRouteSession ? (liveEdgeForm ? "live" : "replay") : "vod")
-        let liveStreaming = liveStreamingClass != "vod"
-        Diagnostics.shared.record(.info, "player.startup", "liveStreaming=\(liveStreaming) class=\(liveStreamingClass)")
+        let probeLiveFamily = isLive || liveRouteSession
         engine.open(url: prepared.url, headers: prepared.headers, mediaID: generation.uuidString,
-                    format: prepared.disc == nil ? descriptor?.format : "mpegts", isLive: isLive, liveStreaming: liveStreaming,
+                    format: prepared.disc == nil ? descriptor?.format : "mpegts", isLive: isLive, packetProbeEnabled: probeLiveFamily,
                     audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
                     cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL, selections: selections)
         if selections != nil { externalSubtitles.restoreAfterReopen(channel) }

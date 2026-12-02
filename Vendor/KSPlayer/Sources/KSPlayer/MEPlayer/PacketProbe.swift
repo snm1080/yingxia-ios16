@@ -11,8 +11,10 @@
 //  exported log shows what the pipeline actually fed the decoders
 //  around a death. The probe is observation-only: it never touches a
 //  packet's contents beyond header fields, never changes a return
-//  value, and exists only when KSOptions.isLiveStreaming is on (the
-//  live/replay family); VOD sessions never create one. Records leave
+//  value, and exists only for sessions the app marks with
+//  KSOptions.packetProbeEnabled (the live/replay family); VOD sessions
+//  never create one. KSOptions.isLiveStreaming stays off, exactly as
+//  in build 77 — the probe changes no decode behaviour. Records leave
 //  through KSOptions.packetProbeSink, which the app forwards into its
 //  diagnostics store under the "packetprobe" category.
 //

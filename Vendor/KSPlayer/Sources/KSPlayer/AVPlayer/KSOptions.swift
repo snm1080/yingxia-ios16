@@ -117,13 +117,17 @@ open class KSOptions {
     public var packetProbeSink: (@Sendable (PacketProbeLevel, String) -> Void)?
     /// Build 79: per-session packet probe shared between the demuxer and
     /// the video track's failure path. Created by MEPlayerItem only when
-    /// isLiveStreaming is on; nil for every other session.
+    /// packetProbeEnabled is on; nil for every other session.
     var packetProbe: PacketProbe?
     /// A recovery keeps the selected stream in both ordinary and companion inputs.
     public var preferredAudioTrackID: Int32?
     public var hardwareDecode = KSOptions.hardwareDecode
     /// Explicit input identity; duration alone can misclassify live TS/HLS.
     public var isLiveStreaming = false
+    /// Build 79 diagnostic only: enables the packet probe for sessions the
+    /// app classified as live/replay family. Deliberately separate from
+    /// isLiveStreaming, which stays false (build 77 behaviour).
+    public var packetProbeEnabled = false
     public var asynchronousDecompression = KSOptions.asynchronousDecompression
     public var videoDisable = false
     public var canStartPictureInPictureAutomaticallyFromInline = KSOptions.canStartPictureInPictureAutomaticallyFromInline

@@ -325,10 +325,11 @@ extension MEPlayerItem {
         duration = TimeInterval(max(formatCtx.pointee.duration, 0)) / TimeInterval(AV_TIME_BASE)
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
-        if options.isLiveStreaming {
+        if options.packetProbeEnabled {
             // Build 79: create the diagnostic packet probe for this
             // live/replay session and log what the demuxer reports about
-            // the chosen video stream. Observation only.
+            // the chosen video stream. Observation only; isLiveStreaming
+            // stays off, exactly as in build 77.
             let probe = PacketProbe(startTimeSeconds: startTime.seconds, sink: options.packetProbeSink)
             packetProbe = probe
             options.packetProbe = probe
