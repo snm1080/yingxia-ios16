@@ -655,9 +655,16 @@ import TVCore
         let liveRouteSession = Self.isWorkerLiveRoute(channel.url)
             || (prepared.backingURL.map(Self.isWorkerLiveRoute) ?? false)
         let probeLiveFamily = isLive || liveRouteSession
+        // Build 81: timestamp linearisation is for replay windows
+        // only — build 68's form judgement narrowed to a window that
+        // has already ended (!isLive, a worker /live route, and not
+        // the live-edge form). True live keeps build 77/80's exact
+        // timestamp behaviour; the still-airing (live-edge) form is
+        // a live play in window clothing and stays out too.
+        let replayWindowLinearize = !isLive && liveRouteSession && !liveEdgeForm
         engine.open(url: prepared.url, headers: prepared.headers, mediaID: generation.uuidString,
                     format: prepared.disc == nil ? descriptor?.format : "mpegts", isLive: isLive, packetProbeEnabled: probeLiveFamily,
-                    dataErrorDropEnabled: probeLiveFamily,
+                    dataErrorDropEnabled: probeLiveFamily, timestampLinearizeEnabled: replayWindowLinearize,
                     audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
                     cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL, selections: selections)
         if selections != nil { externalSubtitles.restoreAfterReopen(channel) }

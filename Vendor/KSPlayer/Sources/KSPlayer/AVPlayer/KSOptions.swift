@@ -136,6 +136,20 @@ open class KSOptions {
     /// EOF/read-deadline behaviour is untouched; VOD sessions leave this
     /// off and decode exactly as in build 77/79.
     public var dataErrorDropEnabled = false
+    /// Build 81 experiment: for replay-window sessions only (the app
+    /// passes build 68's `!isLive && /live route && !liveEdgeForm`
+    /// predicate), MEPlayerItem linearises packet timestamps at the
+    /// demuxer output: when a video packet's DTS jumps forward past
+    /// where the previous packet's DTS + duration put it, the excess
+    /// is phantom time a stitched window playlist's nominal grid
+    /// claims but no frames occupy (under-filled segments), and the
+    /// player would fast-forward through it. The excess accumulates
+    /// into a session offset subtracted from every later packet's
+    /// PTS/DTS on every track, so the splice plays as continuous
+    /// media — what mpv's timestamp linearisation does for the same
+    /// window in SenPlayer. Live and VOD sessions leave this off and
+    /// pass timestamps through exactly as upstream.
+    public var timestampLinearizeEnabled = false
     public var asynchronousDecompression = KSOptions.asynchronousDecompression
     public var videoDisable = false
     public var canStartPictureInPictureAutomaticallyFromInline = KSOptions.canStartPictureInPictureAutomaticallyFromInline

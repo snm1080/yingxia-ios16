@@ -22,6 +22,9 @@ public final class MEPlayerItem: Sendable {
     var cacheTimeline: [PlaybackCacheTimeline] { cacheTimelineLock.withLock { publishedCacheTimeline } }
     /// Build 79: diagnostic packet probe (live/replay sessions only).
     private var packetProbe: PacketProbe?
+    /// Build 81: packet timestamp linearizer (replay-window sessions
+    /// only; see TimestampLinearizer).
+    private var timestampLinearizer: TimestampLinearizer?
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
@@ -334,6 +337,14 @@ extension MEPlayerItem {
             packetProbe = probe
             options.packetProbe = probe
             packetProbeLogOpen(probe: probe, formatCtx: formatCtx)
+        }
+        if options.timestampLinearizeEnabled {
+            // Build 81: replay-window sessions linearise packet
+            // timestamps in the reading loop (see
+            // TimestampLinearizer). It reports through the probe
+            // sink but is independent of the probe: the probe keeps
+            // recording raw timestamps ahead of it.
+            timestampLinearizer = TimestampLinearizer(sink: options.packetProbeSink)
         }
         publishCacheTimeline()
         if state == .failed || state == .closed { return }
@@ -714,6 +725,7 @@ extension MEPlayerItem {
                 #endif
                 isSeek = true
                 packetProbe?.noteSeek()
+                timestampLinearizer?.noteSeek()
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime + startTime.seconds) }
                 if result >= 0 {
                     injectedSubtitlePackets = subtitlePreroll
@@ -1081,14 +1093,23 @@ extension MEPlayerItem {
                         options.readVideoTime = CACurrentMediaTime()
                     }
                     packetProbeRecord(packet: packet, track: first)
+                    // Build 81: linearise AFTER the probe has recorded
+                    // the raw timestamps, BEFORE the track queues the
+                    // packet — decoders only ever see the continuous
+                    // timeline in a replay-window session.
+                    timestampLinearizer?.processVideo(packet: packet, track: first)
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {
                         options.readAudioTime = CACurrentMediaTime()
                     }
+                    timestampLinearizer?.apply(packet: packet, track: first)
                     audioTrack?.putPacket(packet: packet)
                 } else {
-                    if !consumesInjectedSubtitleDuplicate(packet) { first.subtitle?.putPacket(packet: packet) }
+                    if !consumesInjectedSubtitleDuplicate(packet) {
+                        timestampLinearizer?.apply(packet: packet, track: first)
+                        first.subtitle?.putPacket(packet: packet)
+                    }
                 }
             }
         } else {

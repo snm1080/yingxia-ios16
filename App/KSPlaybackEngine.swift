@@ -227,7 +227,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
 
     func open(url: URL, headers: [String: String], mediaID: String, format: String? = nil,
               discPlaylist: Int? = nil, startTime: Double = 0, isLive: Bool = false, packetProbeEnabled: Bool = false,
-              dataErrorDropEnabled: Bool = false,
+              dataErrorDropEnabled: Bool = false, timestampLinearizeEnabled: Bool = false,
               audioURL: URL? = nil, audioHeaders: [String: String] = [:],
               cacheIOURL: URL? = nil, audioCacheIOURL: URL? = nil, selections: KSPlaybackSelections? = nil) {
         shutdown()
@@ -268,6 +268,13 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         // fail, VOD sessions never set it, and isLiveStreaming stays off,
         // so live EOF/read behaviour remains build 77's.
         options.dataErrorDropEnabled = dataErrorDropEnabled
+        // Build 81 experiment: replay-window sessions ONLY (the
+        // session passes build 68's !isLive && /live route &&
+        // !liveEdgeForm predicate — a narrower set than the probe
+        // family) linearise packet timestamps in the core, so a
+        // stitched window's phantom grid gaps stop reading as
+        // fast-forward skips. True live and VOD never set it.
+        options.timestampLinearizeEnabled = timestampLinearizeEnabled
         options.packetProbeSink = { @Sendable level, message in
             switch level {
             case .info: Diagnostics.shared.record(.info, "packetprobe", message)

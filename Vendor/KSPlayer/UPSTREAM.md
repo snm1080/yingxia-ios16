@@ -137,3 +137,37 @@ drop-disabled (VOD) sessions. On-device evidence for the mechanism:
 splice points, each followed immediately by a clean keyframe).
 Experiment approved by Sam, 2026-12-02. This deviation must be
 re-applied after every future Vendor sync.
+
+---
+
+## Fifth local deviation: packet timestamp linearisation for replay windows (2026-12-02, our build 81)
+
+Files: `Sources/KSPlayer/MEPlayer/TimestampLinearizer.swift` (new),
+`Sources/KSPlayer/MEPlayer/MEPlayerItem.swift` (creation, reading-loop
+hooks, seek reset), `Sources/KSPlayer/AVPlayer/KSOptions.swift` (new
+flag).
+
+Upstream passes demuxer timestamps through untouched. For a replay
+window stitched from archive segments, libavformat re-bases each
+segment onto the playlist's nominal EXTINF grid (5.000 s) even when
+the segment carries far fewer frames (1.1–1.8 s in the window's
+tail), so the packet stream jumps forward by the deficit at every
+such splice. Build 80 cured the deaths at those splices (fourth
+deviation) but the surviving playback still fast-forwarded through
+each phantom gap — Sam's "跳着快进", identical on both decoders —
+while mpv (SenPlayer) plays the same window continuously because
+it linearises timestamps. Build 81 does the same at the packet
+layer, gated by a new `KSOptions.timestampLinearizeEnabled` that
+the app sets only for replay windows (build 68's predicate narrowed
+to `!isLive && /live route && !liveEdgeForm`): a video packet whose
+DTS lands more than 0.5 s past the previous video packet's
+DTS + duration folds the excess into a cumulative session offset,
+subtracted from every later packet's PTS/DTS on all tracks; a seek
+zeroes it. The build 79 probe still records raw timestamps ahead of
+the linearizer, and each fold is reported as `event=linearize`
+through the probe sink. Live and VOD sessions never set the flag
+and keep upstream's pass-through exactly. On-device evidence:
+`~/workspace/senplayer-analysis/PROBE79-ANALYSIS.md` §1 (the grid
+rebase and its jump distribution). Experiment approved by Sam,
+2026-12-02. This deviation must be re-applied after every future
+Vendor sync.
