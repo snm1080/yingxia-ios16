@@ -260,6 +260,16 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         // sessions never set it: their decode errors stay fatal and
         // their EOF/seek behaviour is unchanged.
         options.isLiveStreaming = isLive || liveStreaming
+        // Build 79: forward the core's diagnostic packet probe records
+        // (the probe is created inside the core only for the live/replay
+        // family above) into the diagnostics store, category packetprobe.
+        options.packetProbeSink = { @Sendable level, message in
+            switch level {
+            case .info: Diagnostics.shared.record(.info, "packetprobe", message)
+            case .warning: Diagnostics.shared.record(.warning, "packetprobe", message)
+            case .error: Diagnostics.shared.record(.error, "packetprobe", message)
+            }
+        }
         options.isSecondOpen = true
         options.maxBufferDuration = 45
         // Native workers enter these callbacks before they can hop to the UI.

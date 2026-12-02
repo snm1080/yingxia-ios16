@@ -112,6 +112,13 @@ open class KSOptions {
     public var onVideoDecoderFailed: ((String) -> Void)?
     /// Structured native error before fallback/terminal notification, without input URLs.
     public var onVideoDecoderError: ((NSError) -> Void)?
+    /// Build 79 diagnostic packet probe: the app installs this sink to
+    /// forward probe records into its diagnostics store. Observation only.
+    public var packetProbeSink: (@Sendable (PacketProbeLevel, String) -> Void)?
+    /// Build 79: per-session packet probe shared between the demuxer and
+    /// the video track's failure path. Created by MEPlayerItem only when
+    /// isLiveStreaming is on; nil for every other session.
+    var packetProbe: PacketProbe?
     /// A recovery keeps the selected stream in both ordinary and companion inputs.
     public var preferredAudioTrackID: Int32?
     public var hardwareDecode = KSOptions.hardwareDecode

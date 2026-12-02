@@ -20,6 +20,8 @@ public final class MEPlayerItem: Sendable {
     private var cacheIndexPoints: [Int32: [PlaybackCacheTimeline.Point]] = [:]
     private var nextCacheIndexSample = 0.0
     var cacheTimeline: [PlaybackCacheTimeline] { cacheTimelineLock.withLock { publishedCacheTimeline } }
+    /// Build 79: diagnostic packet probe (live/replay sessions only).
+    private var packetProbe: PacketProbe?
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
@@ -323,6 +325,15 @@ extension MEPlayerItem {
         duration = TimeInterval(max(formatCtx.pointee.duration, 0)) / TimeInterval(AV_TIME_BASE)
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
+        if options.isLiveStreaming {
+            // Build 79: create the diagnostic packet probe for this
+            // live/replay session and log what the demuxer reports about
+            // the chosen video stream. Observation only.
+            let probe = PacketProbe(startTimeSeconds: startTime.seconds, sink: options.packetProbeSink)
+            packetProbe = probe
+            options.packetProbe = probe
+            packetProbeLogOpen(probe: probe, formatCtx: formatCtx)
+        }
         publishCacheTimeline()
         if state == .failed || state == .closed { return }
         if formatCtx.pointee.nb_chapters > 0 {
@@ -701,6 +712,7 @@ extension MEPlayerItem {
                 seekTrace += ",result=\(result)"
                 #endif
                 isSeek = true
+                packetProbe?.noteSeek()
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime + startTime.seconds) }
                 if result >= 0 {
                     injectedSubtitlePackets = subtitlePreroll
@@ -955,6 +967,34 @@ extension MEPlayerItem {
         }
     }
 
+    /// Build 79 packet probe: one open record per live/replay session with
+    /// the demuxer's own report of the chosen video stream, so a later
+    /// failure dump can be matched against what the stream claimed to be.
+    private func packetProbeLogOpen(probe: PacketProbe, formatCtx: UnsafeMutablePointer<AVFormatContext>) {
+        guard let track = assetTracks.first(where: { $0.mediaType == .video && $0.isEnabled })
+            ?? assetTracks.first(where: { $0.mediaType == .video })
+        else {
+            probe.emit("event=open video=none start=\(formatCtx.pointee.start_time)")
+            return
+        }
+        let par = track.codecpar
+        probe.emit("event=open codec=\(track.codecName) size=\(par.width)x\(par.height) extradata=\(par.extradata_size) tb=\(track.timebase.num)/\(track.timebase.den) start=\(formatCtx.pointee.start_time)")
+    }
+
+    /// Build 79 packet probe: snapshot the video packet the demuxer just
+    /// produced, before it is handed to the track. Metadata only — nothing
+    /// about the packet or the flow changes when the probe is absent.
+    private func packetProbeRecord(packet: Packet, track: FFmpegAssetTrack) {
+        guard let probe = packetProbe, let core = packet.corePacket else { return }
+        let p = core.pointee
+        let tb = track.timebase
+        let hasDTS = p.dts != Int64.min // AV_NOPTS_VALUE
+        let dtsSeconds = hasDTS ? Double(p.dts) * Double(tb.num) / Double(tb.den) : 0
+        probe.record(PacketProbeMeta(pts: p.pts, dts: p.dts, duration: p.duration, size: p.size,
+                                     flags: p.flags, streamIndex: p.stream_index, pos: p.pos,
+                                     dtsSeconds: dtsSeconds, hasDTS: hasDTS))
+    }
+
     private func reading() -> Int32 {
         defer {
             cacheInputIO.publishBytes()
@@ -1039,6 +1079,7 @@ extension MEPlayerItem {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
+                    packetProbeRecord(packet: packet, track: first)
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {

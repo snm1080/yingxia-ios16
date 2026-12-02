@@ -226,6 +226,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                           self.isCurrentDecoder(decoder, trackID: packet.assetTrack.trackID) else { return }
                     KSLog("Decoder did Failed : \(error)")
                     if self.mediaType == .video {
+                        self.packetProbeDump(packet: packet, decoder: decoder, error: error)
+                    }
+                    if self.mediaType == .video {
                         let failure = error as NSError
                         // AVError is a Swift value: bridging it directly to NSError
                         // loses its native status. Preserve that numeric code only.
@@ -291,6 +294,27 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         if options.decodeVideoTime == 0, mediaType == .video {
             options.decodeVideoTime = CACurrentMediaTime()
         }
+    }
+
+    /// Build 79 packet probe: at the track's failure convergence point,
+    /// hand the probe the packet the decoder just choked on (metadata plus
+    /// its first bytes) so it can dump the demuxer's recent video history.
+    /// Observation only; the failure handling around this call is
+    /// untouched, and the call is a no-op for sessions without a probe.
+    private func packetProbeDump(packet: Packet, decoder: DecodeProtocol, error: Error) {
+        guard let probe = options.packetProbe, let core = packet.corePacket else { return }
+        let p = core.pointee
+        var hex = ""
+        if let data = p.data, p.size > 0 {
+            let bytes = UnsafeBufferPointer(start: data, count: Int(min(32, p.size)))
+            hex = bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        let failure = error as NSError
+        probe.dumpFailure(trigger: PacketProbeMeta(pts: p.pts, dts: p.dts, duration: p.duration, size: p.size,
+                                                   flags: p.flags, streamIndex: p.stream_index, pos: p.pos,
+                                                   dtsSeconds: 0, hasDTS: false),
+                          hex: hex, decoder: "\(type(of: decoder))",
+                          error: "\(failure.domain):\(failure.code)")
     }
 }
 
