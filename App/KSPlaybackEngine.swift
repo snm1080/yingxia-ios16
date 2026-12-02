@@ -227,6 +227,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
 
     func open(url: URL, headers: [String: String], mediaID: String, format: String? = nil,
               discPlaylist: Int? = nil, startTime: Double = 0, isLive: Bool = false, packetProbeEnabled: Bool = false,
+              dataErrorDropEnabled: Bool = false,
               audioURL: URL? = nil, audioHeaders: [String: String] = [:],
               cacheIOURL: URL? = nil, audioCacheIOURL: URL? = nil, selections: KSPlaybackSelections? = nil) {
         shutdown()
@@ -260,6 +261,13 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         // reverted in full: that flag is never set here, exactly as in
         // build 77, so decode/EOF/read behaviour is build 77's.
         options.packetProbeEnabled = packetProbeEnabled
+        // Build 80 experiment: the same live/replay-family predicate also
+        // enables the decoders' data-error drop-resume (drop a splice
+        // point's undecodable packet(s), resume at the next keyframe)
+        // instead of a fatal decode failure. Structural errors still
+        // fail, VOD sessions never set it, and isLiveStreaming stays off,
+        // so live EOF/read behaviour remains build 77's.
+        options.dataErrorDropEnabled = dataErrorDropEnabled
         options.packetProbeSink = { @Sendable level, message in
             switch level {
             case .info: Diagnostics.shared.record(.info, "packetprobe", message)

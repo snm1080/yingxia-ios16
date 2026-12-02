@@ -643,18 +643,21 @@ import TVCore
         let descriptor = channel.playback
         steps = ["正在连接视频", "等待第一帧画面"]
         Diagnostics.shared.record(.info, "player.startup", "stage=prepared elapsed=\(Date().timeIntervalSince(preparationStarted)) live=\(isLive) format=\(descriptor?.format ?? "")")
-        // Build 79: probe-only live-family classification — the session's
-        // live marker, or a worker /live route (live form and replay
-        // windows alike, from any entry point, history included; the
-        // predicates are build 68/77 code). This value gates ONLY the
+        // Build 79: live-family classification — the session's live
+        // marker, or a worker /live route (live form and replay windows
+        // alike, from any entry point, history included; the predicates
+        // are build 68/77 code). Build 79 used it to gate ONLY the
         // diagnostic packet probe (KSOptions.packetProbeEnabled); build
-        // 78's isLiveStreaming lighting is reverted in full, so nothing
-        // here touches decode/EOF/read behaviour — that stays build 77's.
+        // 80 additionally passes it as dataErrorDropEnabled, enabling
+        // the decoders' data-error drop-resume for this family. Build
+        // 78's isLiveStreaming lighting stays reverted in full, so
+        // EOF/read behaviour is still build 77's.
         let liveRouteSession = Self.isWorkerLiveRoute(channel.url)
             || (prepared.backingURL.map(Self.isWorkerLiveRoute) ?? false)
         let probeLiveFamily = isLive || liveRouteSession
         engine.open(url: prepared.url, headers: prepared.headers, mediaID: generation.uuidString,
                     format: prepared.disc == nil ? descriptor?.format : "mpegts", isLive: isLive, packetProbeEnabled: probeLiveFamily,
+                    dataErrorDropEnabled: probeLiveFamily,
                     audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
                     cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL, selections: selections)
         if selections != nil { externalSubtitles.restoreAfterReopen(channel) }

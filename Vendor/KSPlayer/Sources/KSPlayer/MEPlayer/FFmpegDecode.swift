@@ -20,6 +20,46 @@ class FFmpegDecode: DecodeProtocol {
     private var audioResynchronizationPackets = 8
     private var liveResynchronizationPackets = 8
     private var awaitingLiveVideoKeyFrame = false
+    // Build 80 (see Vendor/KSPlayer/UPSTREAM.md): the resync suite below
+    // was gated wholesale on isLiveStreaming. The gate is now the
+    // error-class condition dropResumeEnabled — isLiveStreaming (never
+    // set by the app) OR the app's per-session dataErrorDropEnabled
+    // (live/replay family) — so data-class errors drop-and-resume
+    // without touching live EOF/read semantics. The incident fields
+    // mirror VideoToolboxDecode's for the packet probe's event=drop.
+    private var dropIncidentTrigger: PacketProbeMeta?
+    private var dropIncidentDropped = 0
+    private var dropResumeEnabled: Bool { options.isLiveStreaming || options.dataErrorDropEnabled }
+
+    private func noteDropTrigger(packet: Packet) {
+        guard packet.assetTrack.mediaType == .video else { return }
+        if dropIncidentTrigger == nil {
+            dropIncidentTrigger = PacketProbeMeta.snapshot(packet)
+        }
+        dropIncidentDropped += 1
+    }
+
+    private func noteDroppedPacket() {
+        if dropIncidentTrigger != nil {
+            dropIncidentDropped += 1
+        }
+    }
+
+    private func emitDropIfNeeded(recovered packet: Packet) {
+        defer {
+            dropIncidentTrigger = nil
+            dropIncidentDropped = 0
+        }
+        guard let trigger = dropIncidentTrigger, let probe = options.packetProbe,
+              let recovered = PacketProbeMeta.snapshot(packet) else { return }
+        probe.recordDrop(decoder: "FFmpegDecode", trigger: trigger,
+                         dropped: dropIncidentDropped, recovered: recovered)
+    }
+
+    private func resetDropIncident() {
+        dropIncidentTrigger = nil
+        dropIncidentDropped = 0
+    }
     required init(assetTrack: FFmpegAssetTrack, options: KSOptions, hardwareDecode: Bool? = nil) {
         self.options = options
         seekByBytes = assetTrack.seekByBytes
@@ -46,7 +86,7 @@ class FFmpegDecode: DecodeProtocol {
         guard prepareLivePacket(packet) else { return }
         let sendResult = avcodec_send_packet(codecContext, packet.corePacket)
         if sendResult < 0, sendResult != AVError.tryAgain.code {
-            if shouldResynchronizePacket(mediaType: packet.assetTrack.mediaType, error: sendResult) { return }
+            if shouldResynchronizePacket(packet: packet, error: sendResult) { return }
             completionHandler(.failure(NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: sendResult)))
             return
         }
@@ -72,7 +112,7 @@ class FFmpegDecode: DecodeProtocol {
         while true {
             let result = avcodec_receive_frame(codecContext, coreFrame)
             if result == 0, let inputFrame = coreFrame {
-                guard acceptLiveFrame(mediaType: packet.assetTrack.mediaType,
+                guard acceptLiveFrame(packet: packet,
                     corrupt: inputFrame.pointee.flags & AV_FRAME_FLAG_CORRUPT != 0) else { continue }
                 if packet.assetTrack.mediaType == .audio { audioResynchronizationPackets = 0 }
                 if packet.assetTrack.mediaType == .video {
@@ -204,7 +244,7 @@ class FFmpegDecode: DecodeProtocol {
                 } else if result == AVError.tryAgain.code {
                     break
                 } else {
-                    if shouldResynchronizePacket(mediaType: packet.assetTrack.mediaType, error: result) { break }
+                    if shouldResynchronizePacket(packet: packet, error: result) { break }
                     let error = NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
                     KSLog(error)
                     completionHandler(.failure(error))
@@ -215,41 +255,51 @@ class FFmpegDecode: DecodeProtocol {
     }
 
     private func prepareLivePacket(_ packet: Packet) -> Bool {
-        guard options.isLiveStreaming else { return true }
+        guard dropResumeEnabled else { return true }
         if (packet.corePacket?.pointee.flags ?? 0) & AV_PKT_FLAG_CORRUPT != 0 {
             // MPEG-TS continuity/PES loss cannot be repaired by a decoder.
             // Discard the damaged references and wait for a clean random access
             // point; the app's output deadline bounds an absent next keyframe.
+            // Build 80: drop the packet here instead of feeding it to the
+            // decoder to trip over — same discard, one step earlier.
+            noteDropTrigger(packet: packet)
             avcodec_flush_buffers(codecContext)
             filter.flush()
             if packet.assetTrack.mediaType == .video { awaitingLiveVideoKeyFrame = true }
             return false
         }
         if packet.assetTrack.mediaType == .video, awaitingLiveVideoKeyFrame {
-            guard packet.isKeyFrame else { return false }
+            guard packet.isKeyFrame else {
+                noteDroppedPacket()
+                return false
+            }
             awaitingLiveVideoKeyFrame = false
+            emitDropIfNeeded(recovered: packet)
         }
         return true
     }
 
-    private func shouldResynchronizePacket(mediaType: AVFoundation.AVMediaType, error: Int32) -> Bool {
-        guard options.isLiveStreaming, error == AVError.invalidData.code else {
+    private func shouldResynchronizePacket(packet: Packet, error: Int32) -> Bool {
+        let mediaType = packet.assetTrack.mediaType
+        guard dropResumeEnabled, error == AVError.invalidData.code else {
             return shouldResynchronizeAudio(mediaType: mediaType, error: error)
         }
         guard liveResynchronizationPackets > 0 else { return false }
         liveResynchronizationPackets -= 1
+        noteDropTrigger(packet: packet)
         avcodec_flush_buffers(codecContext)
         filter.flush()
         if mediaType == .video { awaitingLiveVideoKeyFrame = true }
         return true
     }
 
-    private func acceptLiveFrame(mediaType: AVFoundation.AVMediaType, corrupt: Bool) -> Bool {
-        guard options.isLiveStreaming else { return true }
+    private func acceptLiveFrame(packet: Packet, corrupt: Bool) -> Bool {
+        guard dropResumeEnabled else { return true }
         if corrupt {
+            noteDropTrigger(packet: packet)
             avcodec_flush_buffers(codecContext)
             filter.flush()
-            if mediaType == .video { awaitingLiveVideoKeyFrame = true }
+            if packet.assetTrack.mediaType == .video { awaitingLiveVideoKeyFrame = true }
             return false
         }
         liveResynchronizationPackets = 8
@@ -270,6 +320,7 @@ class FFmpegDecode: DecodeProtocol {
         audioResynchronizationPackets = 8
         liveResynchronizationPackets = 8
         awaitingLiveVideoKeyFrame = false
+        resetDropIncident()
         bestEffortTimestamp = Int64(0)
         // seek之后要清空下，不然解码可能还会有缓存，导致返回的数据是之前seek的。
         avcodec_flush_buffers(codecContext)
@@ -287,6 +338,7 @@ class FFmpegDecode: DecodeProtocol {
         audioResynchronizationPackets = 8
         liveResynchronizationPackets = 8
         awaitingLiveVideoKeyFrame = false
+        resetDropIncident()
         bestEffortTimestamp = Int64(0)
         filter.flush()
         if codecContext != nil {

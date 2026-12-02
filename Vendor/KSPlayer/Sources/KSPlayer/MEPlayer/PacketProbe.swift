@@ -52,6 +52,21 @@ struct PacketProbeMeta {
     var compact: String { "\(seq):\(pts)/\(dts)/\(duration)/\(size)/\(flags)" }
 }
 
+extension PacketProbeMeta {
+    /// Snapshot a demux packet's header fields for probe records built
+    /// outside MEPlayerItem (the decoders' build-80 drop incidents).
+    /// Timeline fields stay unset, exactly as in the track's failure
+    /// dump: decoder-side records identify packets by pts/dts, not by
+    /// the reader-side media position.
+    static func snapshot(_ packet: Packet) -> PacketProbeMeta? {
+        guard let core = packet.corePacket else { return nil }
+        let p = core.pointee
+        return PacketProbeMeta(pts: p.pts, dts: p.dts, duration: p.duration, size: p.size,
+                               flags: p.flags, streamIndex: p.stream_index, pos: p.pos,
+                               dtsSeconds: 0, hasDTS: false)
+    }
+}
+
 final class PacketProbe {
     private let sink: (@Sendable (PacketProbeLevel, String) -> Void)?
     private let startTimeSeconds: Double
@@ -112,6 +127,16 @@ final class PacketProbe {
         lock.lock()
         lastDTS = nil
         lock.unlock()
+    }
+
+    /// Build 80: one decoder drop-resume incident that recovered at a
+    /// keyframe. A decoder calls this when, after a data-class error, it
+    /// dropped the trigger packet plus the inter packets behind it
+    /// (`dropped` counts all of them) and resumed decoding at the
+    /// `recovered` keyframe. Proves the mechanism engaged and what one
+    /// toxic point cost; a recovered incident produces no failure dump.
+    func recordDrop(decoder: String, trigger: PacketProbeMeta, dropped: Int, recovered: PacketProbeMeta) {
+        emit("event=drop decoder=\(decoder) trigger pts=\(trigger.pts) dts=\(trigger.dts) dur=\(trigger.duration) size=\(trigger.size) flags=\(trigger.flags) corrupt=\(trigger.isCorrupt ? 1 : 0) dropped=\(dropped) recovered pts=\(recovered.pts) dts=\(recovered.dts) size=\(recovered.size) flags=\(recovered.flags) key=\(recovered.isKeyFrame ? 1 : 0)", level: .warning)
     }
 
     /// Track failure path: emit the trigger packet and the recent ring

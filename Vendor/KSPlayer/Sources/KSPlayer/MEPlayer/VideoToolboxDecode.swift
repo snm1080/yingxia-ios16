@@ -40,6 +40,49 @@ class VideoToolboxDecode: DecodeProtocol {
     private static let swallowedPacketLimit = 120
     private var consecutiveSwallowedPackets = 0
     private var swallowGuardTripped = false
+    // Build 80 (see Vendor/KSPlayer/UPSTREAM.md): data-error drop-resume
+    // bookkeeping for the packet probe. One incident runs from the first
+    // data-class failure (CORRUPT packet, VT BadData) until decoding
+    // resumes at a keyframe; the trigger snapshot and the dropped count
+    // are reported through the probe as a single event=drop record.
+    private var dropIncidentTrigger: PacketProbeMeta?
+    private var dropIncidentDropped = 0
+
+    /// Build 80: data-class decode errors drop-and-resume instead of
+    /// failing the session for sessions the app marked with
+    /// dataErrorDropEnabled (live/replay family). isLiveStreaming keeps
+    /// its own meaning and stays off app-wide; either flag admits a
+    /// packet to the drop paths below.
+    private var dropResumeEnabled: Bool { options.isLiveStreaming || options.dataErrorDropEnabled }
+
+    private func noteDropTrigger(packet: Packet) {
+        if dropIncidentTrigger == nil {
+            dropIncidentTrigger = PacketProbeMeta.snapshot(packet)
+        }
+        dropIncidentDropped += 1
+    }
+
+    private func noteDroppedPacket() {
+        if dropIncidentTrigger != nil {
+            dropIncidentDropped += 1
+        }
+    }
+
+    private func emitDropIfNeeded(recovered packet: Packet) {
+        defer {
+            dropIncidentTrigger = nil
+            dropIncidentDropped = 0
+        }
+        guard let trigger = dropIncidentTrigger, let probe = options.packetProbe,
+              let recovered = PacketProbeMeta.snapshot(packet) else { return }
+        probe.recordDrop(decoder: "VideoToolboxDecode", trigger: trigger,
+                         dropped: dropIncidentDropped, recovered: recovered)
+    }
+
+    private func resetDropIncident() {
+        dropIncidentTrigger = nil
+        dropIncidentDropped = 0
+    }
 
     /// Counts one packet consumed without a completion. Returns true exactly
     /// once, on the call that crosses the fail-fast limit.
@@ -72,15 +115,19 @@ class VideoToolboxDecode: DecodeProtocol {
         guard let corePacket = packet.corePacket?.pointee, let data = corePacket.data else {
             return
         }
-        if options.isLiveStreaming, corePacket.flags & AV_PKT_FLAG_CORRUPT != 0 {
+        if dropResumeEnabled, corePacket.flags & AV_PKT_FLAG_CORRUPT != 0 {
             // Known TS loss is not a hardware capability failure. Leave this
             // decoder selected, retire its references, then resume at the next
             // clean keyframe. The output watchdog bounds a missing keyframe.
+            noteDropTrigger(packet: packet)
             awaitingLiveKeyFrame = true
             return
         }
         if awaitingLiveKeyFrame {
-            guard packet.isKeyFrame else { return }
+            guard packet.isKeyFrame else {
+                noteDroppedPacket()
+                return
+            }
             VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
             guard let replacement = DecompressionSession(assetTrack: session.assetTrack, options: options,
                 formatDescription: session.formatDescription) else {
@@ -89,6 +136,7 @@ class VideoToolboxDecode: DecodeProtocol {
             }
             session = replacement
             awaitingLiveKeyFrame = false
+            emitDropIfNeeded(recovered: packet)
         }
         do {
             if packet.isKeyFrame, session.assetTrack.isAnnexB, corePacket.size > 0,
@@ -121,6 +169,23 @@ class VideoToolboxDecode: DecodeProtocol {
                     return
                 }
                 guard status == noErr else {
+                    if status == kVTVideoDecoderBadDataErr, self.dropResumeEnabled {
+                        // Build 80: data-class error. The packet's bytes
+                        // are damaged — the proven case is the tail of an
+                        // under-filled segment at a splice point, with a
+                        // clean keyframe immediately behind it — so drop
+                        // it and everything up to the next keyframe
+                        // instead of failing the session. The packet is
+                        // swallowed, so it also feeds the fail-fast
+                        // guard: a stream that never produces a frame
+                        // again still escalates to a real failure.
+                        self.noteDropTrigger(packet: packet)
+                        self.awaitingLiveKeyFrame = true
+                        if self.registerSwallowedPacket() {
+                            completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
+                        }
+                        return
+                    }
                     completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
                     return
                 }
@@ -164,6 +229,16 @@ class VideoToolboxDecode: DecodeProtocol {
                     // 解决从后台切换到前台，解码失败的问题
                     needReconfig = true
                 }
+            } else if status == kVTVideoDecoderBadDataErr, dropResumeEnabled {
+                // Build 80: synchronous form of the async BadData path
+                // above — drop the damaged packet, resume at the next
+                // keyframe, and let the swallowed-packet guard escalate
+                // a stream that never recovers.
+                noteDropTrigger(packet: packet)
+                awaitingLiveKeyFrame = true
+                if registerSwallowedPacket() {
+                    throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+                }
             } else {
                 throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
             }
@@ -179,6 +254,10 @@ class VideoToolboxDecode: DecodeProtocol {
         VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
         lastPosition = 0
         startTime = 0
+        // A seek/flush ends any open drop incident silently: the packets
+        // it counted belong to the old timeline, so no event=drop is
+        // emitted for it if a later keyframe completes the wait.
+        resetDropIncident()
     }
 
     func shutdown() {

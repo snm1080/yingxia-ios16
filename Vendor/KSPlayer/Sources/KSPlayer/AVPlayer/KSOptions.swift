@@ -128,6 +128,14 @@ open class KSOptions {
     /// app classified as live/replay family. Deliberately separate from
     /// isLiveStreaming, which stays false (build 77 behaviour).
     public var packetProbeEnabled = false
+    /// Build 80 experiment: for the same live/replay family the app sets
+    /// this so the decoders treat DATA-class errors (VT BadData, CORRUPT
+    /// packets, FFmpeg INVALIDDATA) as drop-and-resume at the next
+    /// keyframe instead of a fatal failure. Structural errors still fail.
+    /// Deliberately separate from isLiveStreaming, which stays false, so
+    /// EOF/read-deadline behaviour is untouched; VOD sessions leave this
+    /// off and decode exactly as in build 77/79.
+    public var dataErrorDropEnabled = false
     public var asynchronousDecompression = KSOptions.asynchronousDecompression
     public var videoDisable = false
     public var canStartPictureInPictureAutomaticallyFromInline = KSOptions.canStartPictureInPictureAutomaticallyFromInline

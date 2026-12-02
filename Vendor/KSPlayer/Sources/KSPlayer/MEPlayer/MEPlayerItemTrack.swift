@@ -7,6 +7,9 @@
 import AVFoundation
 import CoreMedia
 import FFmpegKit
+#if canImport(VideoToolbox)
+import VideoToolbox
+#endif
 protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     init(mediaType: AVFoundation.AVMediaType, frameCapacity: UInt8, options: KSOptions)
     // 是否无缝循环
@@ -228,19 +231,39 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                     if self.mediaType == .video {
                         self.packetProbeDump(packet: packet, decoder: decoder, error: error)
                     }
+                    var nativeErrorCode: Int?
                     if self.mediaType == .video {
                         let failure = error as NSError
                         // AVError is a Swift value: bridging it directly to NSError
                         // loses its native status. Preserve that numeric code only.
                         var details: [String: Any] = [:]
                         if let cause = failure.userInfo[NSUnderlyingErrorKey] as? AVError {
+                            nativeErrorCode = Int(cause.code)
                             details[NSUnderlyingErrorKey] = NSError(domain: "KSPlayer.NativeCodec", code: Int(cause.code))
                         } else if let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError {
+                            nativeErrorCode = cause.code
                             details[NSUnderlyingErrorKey] = NSError(domain: cause.domain, code: cause.code)
                         }
                         self.options.onVideoDecoderError?(NSError(domain: failure.domain, code: failure.code, userInfo: details))
                     }
-                    if decoder is VideoToolboxDecode, !packet.assetTrack.requiresNativeDolbyVision {
+                    // Build 80: in drop-enabled sessions a data-class error
+                    // (VT BadData) must not trigger the VT→FFmpeg swap
+                    // below. The failing packet is an inter frame at a
+                    // splice point and a cold FFmpeg decoder holds no
+                    // reference for it, so re-feeding the same packet is
+                    // guaranteed to fail (build 79 probe evidence: 8/8
+                    // deaths ran exactly this swap before dying) and only
+                    // pollutes the failure path. Fall through to the
+                    // terminal branch instead, handing the session back
+                    // to the app's re-resolve ladder. Structural errors
+                    // keep the swap; drop-disabled sessions are unchanged.
+                    #if canImport(VideoToolbox)
+                    let isDataClassError = self.options.dataErrorDropEnabled
+                        && nativeErrorCode == Int(kVTVideoDecoderBadDataErr)
+                    #else
+                    let isDataClassError = false
+                    #endif
+                    if decoder is VideoToolboxDecode, !packet.assetTrack.requiresNativeDolbyVision, !isDataClassError {
                         // Deliberate local deviation (see Vendor/KSPlayer/UPSTREAM.md):
                         // on the user's A12/iOS 16.6 the native VT decoder can trip on
                         // streams that FFmpeg's VT hwaccel handles fine, and build 23's

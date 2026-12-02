@@ -97,3 +97,43 @@ completes a frame within one GOP) completes the current packet with
 terminal path (track `.failed` → the DV error surface for
 `requiresNativeDolbyVision` tracks). This deviation must be re-applied after
 every future Vendor sync.
+
+---
+
+## Fourth local deviation: data-error drop-resume, probe-gated by error class (2026-12-02, our build 80)
+
+Files: `Sources/KSPlayer/MEPlayer/VideoToolboxDecode.swift`,
+`Sources/KSPlayer/MEPlayer/FFmpegDecode.swift`,
+`Sources/KSPlayer/MEPlayer/MEPlayerItemTrack.swift`,
+`Sources/KSPlayer/AVPlayer/KSOptions.swift` (new flag), plus the build 79
+`PacketProbe` (`event=drop` records).
+
+Upstream gates its whole live tolerance suite (CORRUPT packet discard,
+INVALIDDATA resync budget, corrupt-frame discard, wait-for-keyframe) on
+`KSOptions.isLiveStreaming`. Build 78 lit that flag for live/replay
+sessions and regressed live playback (it also steers EOF/read deadlines),
+so the flag stays off. Build 80 instead decouples the suite by error
+class: a new `KSOptions.dataErrorDropEnabled`, set by the app only for
+live/replay-family sessions (the build 68/77/79 predicate), admits
+data-class errors to the drop paths — CORRUPT packets are discarded
+before decoding, VT `kVTVideoDecoderBadDataErr` (async callback and
+synchronous return) and FFmpeg INVALIDDATA drop the packet and resume
+at the next keyframe via the existing awaiting-keyframe machinery, and
+each recovered incident is reported to the packet probe as `event=drop`.
+Structural errors (InvalidSession, unsupported format, session
+creation) still fail exactly as upstream. Two bounds keep a genuinely
+dead stream from being swallowed forever: VT drops feed the third
+deviation's 120-packet swallowed guard, and FFmpeg drops keep the
+existing 8-packet resync budget, reset by any accepted frame.
+
+The same build disables the second deviation's VT→FFmpeg same-packet
+swap for data-class errors in drop-enabled sessions: build 79's probe
+showed all 8 replay deaths ran that swap — a lone inter frame fed to a
+cold FFmpeg decoder with no reference — and failed with INVALIDDATA
+before dying; the swap remains for structural errors and for all
+drop-disabled (VOD) sessions. On-device evidence for the mechanism:
+`~/workspace/senplayer-analysis/PROBE79-ANALYSIS.md` (deaths are the
+1–2 undecodable tail packets of under-filled segments at playlist
+splice points, each followed immediately by a clean keyframe).
+Experiment approved by Sam, 2026-12-02. This deviation must be
+re-applied after every future Vendor sync.
