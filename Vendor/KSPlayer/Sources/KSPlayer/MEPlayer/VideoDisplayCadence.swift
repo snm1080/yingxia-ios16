@@ -10,6 +10,10 @@ struct VideoDisplayCadence: Equatable {
         let maximum = screenMaximum > 0 ? screenMaximum : 60
         let source = sourceFPS.isFinite && sourceFPS > 0 ? sourceFPS : 60
         let rate = playbackRate.isFinite && playbackRate > 0 ? playbackRate : 1
-        framesPerSecond = source * rate > 60 ? maximum : min(60, maximum)
+        // Nominal 60 fps can arrive as Float(60).nextUp. Allow only the
+        // conversion/product rounding at this boundary, not a higher rate.
+        let standard: Float = 60
+        let roundingTolerance = 2 * standard.ulp
+        framesPerSecond = source * rate > standard + roundingTolerance ? maximum : min(60, maximum)
     }
 }

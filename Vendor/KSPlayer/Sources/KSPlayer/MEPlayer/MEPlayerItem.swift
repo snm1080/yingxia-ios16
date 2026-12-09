@@ -12,6 +12,7 @@ public final class MEPlayerItem: Sendable {
     private let options: KSOptions
     private let operationQueue = OperationQueue()
     private let readState = MEPlaybackReadState()
+    private let packetBudget = MEPlaybackPacketBudget()
     private var formatCtx: UnsafeMutablePointer<AVFormatContext>?
     private let cacheInputIO: PlaybackInputIO
     private let cacheTimelineLock = NSLock()
@@ -521,6 +522,7 @@ extension MEPlayerItem {
                 let frameCapacity = options.videoFrameMaxCount(fps: first.nominalFrameRate, naturalSize: naturalSize, isLive: duration == 0)
                 let track = options.syncDecodeVideo ? SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options)
                 track.delegate = self
+                track.packetCapacityChanged = { [weak self] in self?.packetBudget.wake() }
                 allPlayerItemTracks.append(track)
                 videoTrack = track
                 if first.codecpar.codec_id != AV_CODEC_ID_MJPEG {
@@ -554,6 +556,7 @@ extension MEPlayerItem {
             let frameCapacity = options.audioFrameMaxCount(fps: fps, channelCount: Int(first.audioDescriptor?.audioFormat.channelCount ?? 2))
             let track = options.syncDecodeAudio ? SyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options)
             track.delegate = self
+            track.packetCapacityChanged = { [weak self] in self?.packetBudget.wake() }
             allPlayerItemTracks.append(track)
             audioTrack = track
             videoAudioTracks.append(track)
@@ -724,7 +727,7 @@ extension MEPlayerItem {
                 }
             } else if state == .reading {
                 autoreleasepool {
-                    _ = reading()
+                    readNextPacket()
                 }
             }
         }
@@ -955,6 +958,28 @@ extension MEPlayerItem {
         }
     }
 
+    private var compressedPacketBytes: Int64 {
+        allPlayerItemTracks.reduce(Int64(0)) { $0 + $1.packetByteCount }
+    }
+
+    private func readNextPacket() {
+        switch packetBudget.wait(queuedBytes: { self.compressedPacketBytes }, isReading: { self.state == .reading }) {
+        case .allowed:
+            guard state == .reading else { return }
+            autoreleasepool { _ = reading() }
+        case .interrupted:
+            return
+        case .timedOut:
+            failPacketBudget("音视频缓冲未能及时释放，请重试或切换线路。")
+        }
+    }
+
+    private func failPacketBudget(_ message: String) {
+        guard readState.transition(from: .reading, to: .failed) else { return }
+        timer.fireDate = Date.distantFuture
+        delegate?.sourceDidFailed(error: NSError(description: message))
+    }
+
     private func reading() -> Int32 {
         defer {
             cacheInputIO.publishBytes()
@@ -976,6 +1001,12 @@ extension MEPlayerItem {
             return 0
         }
         if readResult == 0 {
+            // The gate runs before each read, so at most this one packet can
+            // exceed the aggregate ceiling. Reject malformed/huge single AUs.
+            guard packetBudget.acceptsPacket(size: Int(corePacket.pointee.size)) else {
+                self.error = NSError(description: "视频数据包过大，请切换线路。")
+                return AVError.invalidData.code
+            }
             if let outputFormatCtx, let formatCtx {
                 let index = Int(corePacket.pointee.stream_index)
                 if let outputIndex = streamMapping[index],
@@ -1162,11 +1193,13 @@ extension MEPlayerItem {
 
     private func pause() {
         readState.transition(from: .reading, to: .paused)
+        packetBudget.wake()
     }
 
     private func resume() {
         if readState.transition(from: .paused, to: .reading) {
             timer.fireDate = Date.distantPast
+            packetBudget.wake()
         }
     }
 }
@@ -1210,6 +1243,7 @@ extension MEPlayerItem: MediaPlayback {
         guard state != .closed else { return }
         invalidateAudioClockUpdates()
         state = .closed
+        packetBudget.reset()
         av_packet_free(&outputPacket)
         stopRecord()
         // 故意循环引用。等结束了。才释放
@@ -1282,6 +1316,7 @@ extension MEPlayerItem: MediaPlayback {
             DispatchQueue.main.async { completion(false) }
             return
         }
+        packetBudget.reset()
         if previous == .finished { read() }
         isAudioStalled = audioTrack == nil
     }

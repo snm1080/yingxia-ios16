@@ -52,6 +52,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     var loadedTime: TimeInterval { TimeInterval(frameCount) / TimeInterval(fps) }
     let description: String
     weak var delegate: CodecCapacityDelegate?
+    var packetCapacityChanged: (() -> Void)?
     let mediaType: AVFoundation.AVMediaType
     let outputRenderQueue: CircularBuffer<Frame>
     var isLoopModel = false
@@ -403,7 +404,11 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 if isEndOfFile, packetQueue.count == 0 {
                     state = .finished
                 } else {
-                    guard let packet = packetQueue.pop(wait: true), state != .closed,
+                    let queuedPacket = packetQueue.pop(wait: true)
+                    // pop has released the packet queue lock before notifying
+                    // the demux admission gate, avoiding lock-order inversion.
+                    packetCapacityChanged?()
+                    guard let packet = queuedPacket, state != .closed,
                           let generation = packet.decodeGeneration,
                           outputRenderQueue.generation == generation else {
                         continue

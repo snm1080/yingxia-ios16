@@ -13,18 +13,23 @@ final class MEPlaybackReadState: @unchecked Sendable {
         return state
     }
 
-    func set(_ value: MESourceState) {
+    /// An item owns one input lifetime. A late open/seek/read result must not
+    /// revive its reader after shutdown has interrupted I/O and queued close.
+    @discardableResult func set(_ value: MESourceState) -> Bool {
         condition.lock()
+        defer { condition.unlock() }
+        guard state != .closed else { return false }
         state = value
         condition.broadcast()
-        condition.unlock()
+        return true
     }
 
     @discardableResult func transition(from old: MESourceState, to value: MESourceState,
+                                       when predicate: () -> Bool = { true },
                                        preparing: () -> Void = {}) -> Bool {
         condition.lock()
         defer { condition.unlock() }
-        guard state == old else { return false }
+        guard state != .closed, state == old, predicate() else { return false }
         preparing()
         state = value
         condition.broadcast()
@@ -41,10 +46,11 @@ final class MEPlaybackReadState: @unchecked Sendable {
     /// separate comparisons can reject a valid seek when capacity resumes the
     /// reader between them. The old state decides whether to restart EOF input.
     @discardableResult func transition(from allowed: [MESourceState], to value: MESourceState,
+                                       when predicate: () -> Bool = { true },
                                        preparing: (MESourceState) -> Void) -> MESourceState? {
         condition.lock()
         defer { condition.unlock() }
-        guard allowed.contains(state) else { return nil }
+        guard state != .closed, allowed.contains(state), predicate() else { return nil }
         let previous = state
         preparing(previous)
         state = value

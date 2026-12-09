@@ -10,9 +10,35 @@ import FFmpegKit
 import VideoToolbox
 
 class VideoToolboxDecode: DecodeProtocol {
+    private final class SubmissionSlots {
+        private let condition = NSCondition()
+        private let maximum: Int
+        private var available: Int
+        init(value: Int) { maximum = value; available = value }
+        var hasPendingFrames: Bool {
+            condition.lock(); defer { condition.unlock() }
+            return available < maximum
+        }
+        func wait() {
+            condition.lock(); defer { condition.unlock() }
+            while available == 0 { condition.wait() }
+            available -= 1
+        }
+        func signal() {
+            condition.lock(); defer { condition.unlock() }
+            available += 1
+            condition.signal()
+        }
+    }
+
     private var session: DecompressionSession {
         didSet {
             VTDecompressionSessionInvalidate(oldValue.decompressionSession)
+            // Invalidation may retire old callbacks. Their captured permits
+            // belong to that session, never to the replacement's new slots.
+            diagnosticLock.withLock {
+                submissionSlots = SubmissionSlots(value: maximumSubmitted)
+            }
         }
     }
 
@@ -52,9 +78,24 @@ class VideoToolboxDecode: DecodeProtocol {
         return true
     }
 
+    // SubmissionSlots (lmentor build13): bound the number of packets submitted
+    // to VideoToolbox whose output callbacks have not yet returned, so a
+    // stalled session cannot be fed without limit. Complementary to the
+    // swallow guard above: the slots bound in-flight work immediately, the
+    // guard still terminates the P5 swallow paths on the DV error surface.
+    private let maximumSubmitted: Int
+    private var submissionSlots: SubmissionSlots
+    private let diagnosticLock = NSLock()
+    var hasPendingFrames: Bool {
+        diagnosticLock.withLock { submissionSlots }.hasPendingFrames
+    }
+
     init(options: KSOptions, session: DecompressionSession) {
         self.options = options
         self.session = session
+        maximumSubmitted = min(8, max(2, Int(options.videoFrameMaxCount(fps: session.assetTrack.nominalFrameRate,
+            naturalSize: session.assetTrack.naturalSize, isLive: options.isLiveStreaming))))
+        submissionSlots = SubmissionSlots(value: maximumSubmitted)
     }
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
@@ -116,7 +157,15 @@ class VideoToolboxDecode: DecodeProtocol {
             let packetFlags = corePacket.flags
             let duration = corePacket.duration
             let size = corePacket.size
+            // Refill one bounded native slot as each callback completes. A
+            // wait-for-all barrier every eight inputs drains decoder overlap
+            // even when earlier callbacks have already returned their slots.
+            // Only this decode worker waits; callbacks hold no gate lock while
+            // delivering output into the bounded picture queue.
+            let submissionSlots = diagnosticLock.withLock { self.submissionSlots }
+            submissionSlots.wait()
             let status = VTDecompressionSessionDecodeFrame(decodingSession.decompressionSession, sampleBuffer: sampleBuffer, flags: flags, infoFlagsOut: &flagOut) { [weak self] status, infoFlags, imageBuffer, _, _ in
+                defer { submissionSlots.signal() }
                 guard let self else {
                     return
                 }
@@ -152,20 +201,25 @@ class VideoToolboxDecode: DecodeProtocol {
                 if !flags.contains(._EnableAsynchronousDecompression) {
                     VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
                 }
-            } else if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
-                if packet.isKeyFrame {
-                    throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
-                } else if registerSwallowedPacket() {
-                    // Swallowed packet (B2) past the limit: reconfiguring
-                    // again would just repeat the cycle, so complete this
-                    // packet with the session's own error instead.
-                    completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
-                } else {
-                    // 解决从后台切换到前台，解码失败的问题
-                    needReconfig = true
-                }
             } else {
-                throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+                // VideoToolbox guarantees no output callback when submission
+                // itself fails, so this path owns the permit's single release.
+                submissionSlots.signal()
+                if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+                    if packet.isKeyFrame {
+                        throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+                    } else if registerSwallowedPacket() {
+                        // Swallowed packet (B2) past the limit: reconfiguring
+                        // again would just repeat the cycle, so complete this
+                        // packet with the session's own error instead.
+                        completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
+                    } else {
+                        // 解决从后台切换到前台，解码失败的问题
+                        needReconfig = true
+                    }
+                } else {
+                    throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+                }
             }
         } catch {
             completionHandler(.failure(error))

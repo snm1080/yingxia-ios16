@@ -152,6 +152,52 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         }
     }
 
+    /// Free a blocked producer only when the next queued item already
+    /// supersedes the head. Both items and the epoch share pop's queue lock.
+    func discardSupersededHead(generation: UInt64, when supersedes: @escaping (Item, Item) -> Bool) -> Bool {
+        pop { head, count in
+            guard self._generation == generation, count >= 2, count == self.maxCount,
+                  let next = self._buffer[Int((self.headIndex &+ 1) & self.mask)] else { return false }
+            return supersedes(head, next)
+        } != nil
+    }
+
+    /// Atomically discard stale head items up to the latest queued item matching
+    /// `predicate`, freeing every skipped slot and returning the match plus the
+    /// number of skipped items. Leaves the queue unchanged if nothing matches.
+    func skipToLatest(where predicate: (Item) -> Bool) -> (item: Item, skipped: Int)? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !destroyed, headIndex != tailIndex else { return nil }
+        var match: UInt?
+        var index = headIndex
+        while index != tailIndex {
+            if let item = _buffer[Int(index & mask)], predicate(item) {
+                match = index
+            }
+            index &+= 1
+        }
+        guard let target = match, let matched = _buffer[Int(target & mask)] else { return nil }
+        var skipped = 0
+        while headIndex != target {
+            let slot = Int(headIndex & mask)
+            if let removed = _buffer[slot] {
+                queuedBytes -= max(0, sizeOf(removed))
+                queuedDuration -= measuredDuration(removed)
+                skipped += 1
+            }
+            _buffer[slot] = nil
+            headIndex &+= 1
+        }
+        let targetSlot = Int(target & mask)
+        queuedBytes -= max(0, sizeOf(matched))
+        queuedDuration -= measuredDuration(matched)
+        _buffer[targetSlot] = nil
+        headIndex &+= 1
+        condition.broadcast()
+        return (matched, skipped)
+    }
+
     /// A decoder-control callback can arrive before the worker begins waiting.
     /// Preserve that wake until pop observes it, even with no media packet.
     func wake() {
