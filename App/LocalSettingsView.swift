@@ -27,6 +27,7 @@ struct LocalSettingsView: View {
                 LocalSettingsCard(symbol: "seal.fill", title: "媒体徽章") { LocalMediaBadgeSettingsView() }
                 LocalSettingsCard(symbol: "shield.lefthalf.filled", title: "去广告") { LocalAdSettingsView() }
                 LocalSettingsCard(symbol: "archivebox", title: "备份迁移") { LocalBackupSettingsView() }
+                LocalSettingsCard(symbol: "arrow.triangle.2.circlepath", title: "观影记录同步") { LocalWebHTVSyncSettingsView() }
             }
             .frame(maxWidth: Layout.settingsWidth).padding(16).frame(maxWidth: .infinity)
         }
@@ -97,6 +98,32 @@ struct LocalAboutView: View {
                     SettingsLinkRow(symbol: "doc.plaintext", title: "开源许可") { LicensesView() }
                     SettingsLinkRow(symbol: "stethoscope", title: "诊断") { DiagnosticsView() }
                     SettingsLinkRow(symbol: "hand.raised", title: "数据与隐私") { LocalDataSettingsView() }
+                }
+            }
+        }
+    }
+}
+
+/// WebHTV viewing-record sync. The same section also exists in FormSettingsView,
+/// but that surface is unreachable from the iPad settings grid, so the controls
+/// live here too, bound to the same AppStorage keys.
+private struct LocalWebHTVSyncSettingsView: View {
+    @Environment(Store.self) private var store
+    @AppStorage(WebHTVSync.enabledKey) private var syncsWithWebHTV = false
+    @AppStorage(WebHTVSync.addressKey) private var webHTVSyncAddress = ""
+    @AppStorage(WebHTVSync.tokenKey) private var webHTVSyncToken = ""
+    var body: some View {
+        SettingsPage(title: "观影记录同步", symbol: "arrow.triangle.2.circlepath") {
+            SettingsGroup(footer: "与手机、车机 WebHTV 共用自建同步服务器：播放进度自动上报，打开 App 时拉取其他设备的记录。填服务器根地址即可。") {
+                Toggle("观影记录同步", isOn: $syncsWithWebHTV)
+                    .appOnChange(of: syncsWithWebHTV) { _, on in if on { store.pullWebHTVSync() } }
+                if syncsWithWebHTV {
+                    TextField("同步服务器地址（https://…）", text: $webHTVSyncAddress)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onSubmit { store.pullWebHTVSync() }
+                    SecureField("Token（可选）", text: $webHTVSyncToken)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onSubmit { store.pullWebHTVSync() }
                 }
             }
         }
