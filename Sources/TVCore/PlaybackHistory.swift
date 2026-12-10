@@ -227,6 +227,9 @@ extension PlaybackHistoryEntry {
     public var recordingScope: String?
     /// Called after the history changes here (not after `adopt`), for iCloud sync.
     @PerceptionIgnored public var onChange: (@MainActor () -> Void)?
+    /// Called with the entries a local removal took out (never for `adopt`),
+    /// for WebHTV sync tombstone reporting. `all` is a full clear.
+    @PerceptionIgnored public var onRemove: (@MainActor ([PlaybackHistoryEntry], Bool) -> Void)?
 
     public init(file: URL? = nil, cache: MediaCache = .shared, defaults: UserDefaults = .standard) {
         self.cache = cache
@@ -343,7 +346,9 @@ extension PlaybackHistoryEntry {
     public func remove(_ id: String) { remove(Set([id])) }
     public func remove(_ ids: Set<String>) {
         refreshPendingEntries()
+        let removed = entries.filter { ids.contains($0.id) }
         entries.removeAll { ids.contains($0.id) }; persist(); onChange?()
+        if !removed.isEmpty { onRemove?(removed, false) }
     }
     public func entries(in scope: String?) -> [PlaybackHistoryEntry] { entries.filter { $0.context.libraryScope == scope } }
     /// Attach old catalog origins to their imported subscription identities once. Progress, dates and
@@ -363,7 +368,12 @@ extension PlaybackHistoryEntry {
         refreshPendingEntries()
         remove(Set(entries(in: scope).map(\.id)))
     }
-    public func clear() { entries.removeAll(); persist(); onChange?() }
+    public func clear() {
+        refreshPendingEntries()
+        let removed = entries
+        entries.removeAll(); persist(); onChange?()
+        if !removed.isEmpty { onRemove?(removed, true) }
+    }
     private static func bounded(_ values: [PlaybackHistoryEntry]) -> [PlaybackHistoryEntry] {
         var counts: [String: Int] = [:]
         return values.filter { entry in

@@ -274,6 +274,9 @@ import TVCore
         MusicDownloadLibrary.shared.wake()
         setUpListening()
         setUpCloudSync()
+        playbackHistory.onRemove = { entries, all in
+            WebHTVSync.shared.reportDeleted(entries, all: all)
+        }
     }
     // MARK: Listening sources (#289)
 
@@ -1006,6 +1009,21 @@ import TVCore
         hidden.onChange = { sync.changed("hiddenSources") }
         order.onChange = { sync.changed("sourceOrder"); sync.changed("sourceOrderOn") }
     }
+    /// WebHTV viewing-record sync: pull other devices' records into history.
+    /// Called after subscriptions restore and on foreground; inert until the
+    /// server address is configured in Settings.
+    func pullWebHTVSync() {
+        guard subscription != nil else { return }
+        let config = subscription
+        WebHTVSync.shared.pull(history: playbackHistory, scope: historyScope) { siteKey in
+            guard let config else { return nil }
+            if let site = config.sites.first(where: { $0.sourceKey == siteKey }) {
+                return site.origin(or: config.origin)
+            }
+            return config.origin
+        }
+    }
+
     private var syncedSubscriptions: [String: SyncedSubscription] {
         Dictionary(subscriptions.enumerated().map { ($0.element.address, SyncedSubscription(entry: $0.element, rank: $0.offset, group: localSourceGroups[$0.element.address] ?? .subscription)) },
                    uniquingKeysWith: { first, _ in first })
@@ -1273,6 +1291,7 @@ import TVCore
                                 resumePosition: Double? = nil) -> Channel {
         var context = PlaybackHistoryContext(origin: client.origin, site: client.site, video: video, episode: episode)
         context.historyScope = historyScope ?? ""
+        WebHTVSync.shared.noteEpisodeAddress(episode.address, for: context)
         if resolved.playback?.reading != nil, resumePosition != 0 {
             context.readingProgress = visibleHistory.first {
                 PlaybackHistoryContext.sourceIdentity($0.context.origin) == PlaybackHistoryContext.sourceIdentity(context.origin) &&

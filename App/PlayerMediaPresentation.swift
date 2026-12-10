@@ -206,7 +206,11 @@ struct CompactPlayerInformationPanel: View {
         WithPerceptionTracking {
             VStack(alignment: .leading, spacing: 16) {
                 summary("标题", title)
-                summary("ID", channel.historyContext?.episodeID ?? channel.id)
+                // Never the composite channel id (group|name|url): copying ID
+                // must yield just the address segment, and the original
+                // (pre-resolution) address gets its own copyable row.
+                summary("ID", channel.historyContext?.episodeID ?? channel.url.absoluteString)
+                field("原始地址", channel.url.absoluteString)
                 let info = session.engine.playbackInfo
                 summary("分辨率", info.width > 0 && info.height > 0 ? "\(info.width) × \(info.height)" : "探测中", copyable: false)
                 field("URL", session.currentPlaybackURL?.absoluteString ?? "")

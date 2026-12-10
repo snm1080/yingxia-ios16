@@ -1300,6 +1300,7 @@ import TVCore
     func saveHistory(completed: Bool = false, item: AVPlayerItem? = nil) {
         guard let context = historyContext, engine.isReady, pendingResume == nil, !restoringPosition, !seekingSegment, !engine.seeking else { return }
         history.record(context, position: completed && duration > 0 ? duration : position, duration: duration)
+        WebHTVSync.shared.report(context: context, position: position, duration: duration, completed: completed)
     }
     func choose(quality: Int?) {
         guard let channel = playing, quality != self.quality else { return }

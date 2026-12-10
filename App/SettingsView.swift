@@ -420,6 +420,9 @@ struct FormSettingsView: View {
     @AppStorage(ErrorReports.key) private var sendsErrorReports = true
     @AppStorage(TMDBMatch.key) private var looksUpTMDB = true
     @AppStorage(CloudSync.enabledKey) private var syncsWithICloud = true
+    @AppStorage(WebHTVSync.enabledKey) private var syncsWithWebHTV = false
+    @AppStorage(WebHTVSync.addressKey) private var webHTVSyncAddress = ""
+    @AppStorage(WebHTVSync.tokenKey) private var webHTVSyncToken = ""
     #if os(macOS)
     @State private var choosesFile = false
     #endif
@@ -564,6 +567,24 @@ struct FormSettingsView: View {
                         .appOnChange(of: syncsWithICloud) { _, on in store.cloudSync?.setEnabled(on) }
                     } footer: {
                         Text(SettingsNote.iCloud)
+                    }
+
+                    Section {
+                        Toggle(isOn: $syncsWithWebHTV) {
+                            FormLabel(symbol: "arrow.triangle.2.circlepath", tint: .teal, title: "观影记录同步")
+                        }
+                        .settingsSwitch()
+                        .appOnChange(of: syncsWithWebHTV) { _, on in if on { store.pullWebHTVSync() } }
+                        if syncsWithWebHTV {
+                            TextField("同步服务器地址（https://…）", text: $webHTVSyncAddress)
+                                .autocorrectionDisabled()
+                                .onSubmit { store.pullWebHTVSync() }
+                            SecureField("Token（可选）", text: $webHTVSyncToken)
+                                .autocorrectionDisabled()
+                                .onSubmit { store.pullWebHTVSync() }
+                        }
+                    } footer: {
+                        Text("与手机、车机 WebHTV 共用自建同步服务器：播放进度自动上报，打开 App 时拉取其他设备的记录。填服务器根地址即可。")
                     }
 
                     #if os(iOS)

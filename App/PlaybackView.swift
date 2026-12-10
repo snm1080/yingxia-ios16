@@ -1123,6 +1123,7 @@ import IOKit.pwr_mgt
         let length = item.duration.seconds
         let time = completed && length.isFinite ? length : item.currentTime().seconds
         history.record(context, position: time, duration: length.isFinite ? length : 0)
+        WebHTVSync.shared.report(context: context, position: time, duration: length.isFinite ? length : 0, completed: completed)
     }
 
     /// Per-episode state: where its history goes, where it resumes, the intro and outro to skip, its danmaku.

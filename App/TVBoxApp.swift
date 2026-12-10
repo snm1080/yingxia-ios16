@@ -54,6 +54,7 @@ import TVCore
                             store.startSubscriptionUpdates()
                             // After the saved subscriptions load, so the ones another device added load beside them.
                             store.cloudSync?.start()
+                            store.pullWebHTVSync()
                         }
                         .task {
                             // Builds before 1.1 recorded no version, so earlier use shows as a saved subscription.
@@ -104,6 +105,7 @@ import TVCore
                                 Task { await ErrorReports.shared.sendIfDue() }
                                 // Another viewer may have taken over the Apple TV: ask iCloud for what changed (#584).
                                 store.cloudSync?.refresh()
+                                store.pullWebHTVSync()
                             }
                             #if os(tvOS) || os(macOS)
                             // Phones only see the TV while the app is open.
