@@ -514,13 +514,23 @@ import TVCore
             // explicit user choice above both) is untouched. Neither path
             // consults the danmaku API configuration, so a source's own
             // comments appear even with no API configured.
-            var loaded = await MediaDanmakuRegistry.descriptor(for: channel.url)?.suppliedComments()
+            let descriptor = MediaDanmakuRegistry.descriptor(for: channel.url)
+            let outcome = await descriptor?.suppliedOutcome()
+            var loaded = outcome?.comments
             if loaded == nil { loaded = await DanmakuSource.comments(for: channel.url) }
-            guard let comments = loaded, !Task.isCancelled, let self,
+            guard !Task.isCancelled, let self,
                   self.sourceDanmakuGeneration == active, !self.catalogDanmaku.selection.hasExplicitChoice,
                   LocalDanmakuPreferences.enabled(), LocalDanmakuPreferences.builtinEnabled() else { return }
-            self.sourceDanmaku = comments; self.sourceDanmakuLoaded = true
-            self.mediaEnhancements.sourceLoaded(count: comments.count)
+            if let comments = loaded {
+                self.sourceDanmaku = comments; self.sourceDanmakuLoaded = true
+                self.mediaEnhancements.sourceLoaded(count: comments.count)
+            } else if let outcome, descriptor?.feed != nil {
+                // The source named a feed and it delivered none: say so in
+                // the panel, empty and failed kept apart, instead of the
+                // silent nothing this used to leave behind.
+                if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
+                else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+            }
         }
         sourceDanmakuLoading = task
         await task.value

@@ -209,6 +209,9 @@ import UniformTypeIdentifiers
 struct CatalogDanmakuSettingsView: View {
     let model: CatalogDanmakuModel
     let channelName: String
+    /// Where the displayed danmaku came from, when the enhancements stack
+    /// knows; the sheet's own status below covers the catalog flow.
+    var enhancements: NativeMediaEnhancements? = nil
     @Environment(\.dismiss) private var dismiss
     @AppStorage("danmakuServer") private var server = CatalogDanmakuClient.defaultServer
     @AppStorage("danmakuOfficialLookup") private var officialLookup = true
@@ -235,6 +238,10 @@ struct CatalogDanmakuSettingsView: View {
                                 .accessibilityIdentifier("danmaku.automatic")
                             Text(L10n.text("Matching comments appear automatically. If none match or the service is unavailable, the video stays clear."))
                                 .font(.caption).foregroundStyle(.secondary)
+                            if let enhancements, !enhancements.sourceLine.isEmpty {
+                                Text(enhancements.sourceLine).font(.caption.weight(.semibold))
+                                    .accessibilityIdentifier("danmaku.sourceLine")
+                            }
                             Text(status).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("danmaku.status")
                             Button(L10n.text("Retry automatic matching")) { model.retryAutomatic() }.disabled(model.context == nil)
                             if !model.track.isEmpty {

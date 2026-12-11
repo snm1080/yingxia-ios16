@@ -41,6 +41,20 @@ public struct MediaDanmakuDescriptor: Sendable, Equatable {
         self.feed = feed; self.live = live; self.baseURL = baseURL; self.headers = headers
     }
 }
+/// How a source-supplied feed fetch ended, kept apart so the player can
+/// say which happened: comments arrived, the feed answered with none, or
+/// the fetch itself failed. `suppliedComments()` collapses the last two
+/// to nil for callers that only fall back silently.
+public enum SuppliedDanmakuOutcome: Sendable {
+    case loaded([Danmaku])
+    case empty
+    case failed
+    public var comments: [Danmaku]? {
+        if case .loaded(let comments) = self { return comments }
+        return nil
+    }
+}
+
 public extension MediaDanmakuDescriptor {
     /// Downloads the source-supplied comment feed and parses it with the shared
     /// danmaku parser (Bilibili-style XML, dandanplay JSON). Returns nil on any
@@ -48,7 +62,13 @@ public extension MediaDanmakuDescriptor {
     /// sources silently. The feed address is minted by the serving worker, so
     /// callers fetch it as playback starts, never later.
     func suppliedComments(session: URLSession = .shared) async -> [Danmaku]? {
-        guard let feed else { return nil }
+        await suppliedOutcome(session: session).comments
+    }
+
+    /// The same fetch as `suppliedComments()`, with the empty and failed
+    /// endings kept apart for display.
+    func suppliedOutcome(session: URLSession = .shared) async -> SuppliedDanmakuOutcome {
+        guard let feed else { return .failed }
         // Build 71: within a session the same feed is fetched once. The
         // KS session and the playback view used to fetch an episode's
         // feed two or three times over, and dou's /danmaku route answers
@@ -56,20 +76,20 @@ public extension MediaDanmakuDescriptor {
         // effect) - so the repeats both provoked the stub and then read
         // as failures of a feed that had already loaded. Successful
         // results are shared and briefly cached in SuppliedFeedStore.
-        return await SuppliedFeedStore.shared.comments(for: feed) {
-            await self.fetchSuppliedComments(session: session)
+        return await SuppliedFeedStore.shared.outcome(for: feed) {
+            await self.fetchSuppliedOutcome(session: session)
         }
     }
 
-    private func fetchSuppliedComments(session: URLSession) async -> [Danmaku]? {
-        guard let feed else { return nil }
+    private func fetchSuppliedOutcome(session: URLSession) async -> SuppliedDanmakuOutcome {
+        guard let feed else { return .failed }
         // Build 69: the feed address is resolved at use — a canonical
         // address against the bundle's current base, a written loopback
         // address relocated — so a feed registered by an earlier worker
         // generation still answers. Resolution failing keeps the written
         // address, whose failure is the one this method already reports.
         let target = await WorkerAddress.resolve(feed, http: HTTPClient())
-        guard let url = URL(string: target) else { return nil }
+        guard let url = URL(string: target) else { return .failed }
         var request = URLRequest(url: url, timeoutInterval: 30)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         // Build 71: an answered-but-unusable body is retried before it
@@ -83,23 +103,23 @@ public extension MediaDanmakuDescriptor {
             if attempt > 0 {
                 Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-retry feed=\(feed) attempt=\(attempt)")
                 try? await Task.sleep(nanoseconds: attempt == 1 ? 3_000_000_000 : 5_000_000_000)
-                if Task.isCancelled { return nil }
+                if Task.isCancelled { return .failed }
             }
             guard let (data, response) = try? await session.data(for: request) else {
                 Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=network")
-                return nil
+                return .failed
             }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                 Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-failed feed=\(feed) reason=http-\((response as? HTTPURLResponse)?.statusCode ?? -1)")
-                return nil
+                return .failed
             }
             if let parsed = try? CatalogDanmakuParser.parse(data), !parsed.isEmpty {
                 Diagnostics.shared.record(.info, "danmaku", "event=supplied-feed feed=\(feed) comments=\(parsed.count) bytes=\(data.count)")
-                return parsed.map { comment in
+                return .loaded(parsed.map { comment in
                     Danmaku(time: comment.time,
                             position: comment.mode == .top ? .top : comment.mode == .bottom ? .bottom : .scroll,
                             color: comment.color, text: comment.text)
-                }
+                })
             }
             guard attempt == 2 else { continue }
             // The fetch answered every time; the body simply holds no
@@ -109,9 +129,9 @@ public extension MediaDanmakuDescriptor {
             // the record says so - supplied-feed-failed is reserved
             // for the network and HTTP failures above.
             Diagnostics.shared.record(.debug, "danmaku", "event=supplied-feed-empty feed=\(feed) bytes=\(data.count)")
-            return nil
+            return .empty
         }
-        return nil
+        return .empty
     }
 }
 
@@ -141,22 +161,22 @@ private actor SuppliedFeedStore {
     static let shared = SuppliedFeedStore()
     private struct Entry { let comments: [Danmaku]; let storedAt: Date }
     private var entries: [String: Entry] = [:]
-    private var inFlight: [String: Task<[Danmaku]?, Never>] = [:]
+    private var inFlight: [String: Task<SuppliedDanmakuOutcome, Never>] = [:]
     private let freshness: TimeInterval = 600
 
-    func comments(for feed: String, fetch: @Sendable @escaping () async -> [Danmaku]?) async -> [Danmaku]? {
+    func outcome(for feed: String, fetch: @Sendable @escaping () async -> SuppliedDanmakuOutcome) async -> SuppliedDanmakuOutcome {
         if let entry = entries[feed], Date().timeIntervalSince(entry.storedAt) < freshness {
             Diagnostics.shared.record(.info, "danmaku", "event=supplied-feed-cache-hit feed=\(feed) comments=\(entry.comments.count)")
-            return entry.comments
+            return .loaded(entry.comments)
         }
         if let task = inFlight[feed] { return await task.value }
         let task = Task { await fetch() }
         inFlight[feed] = task
         let result = await task.value
         inFlight[feed] = nil
-        if let result, !result.isEmpty {
+        if let comments = result.comments, !comments.isEmpty {
             if entries.count >= 64 { entries.removeAll() }
-            entries[feed] = Entry(comments: result, storedAt: Date())
+            entries[feed] = Entry(comments: comments, storedAt: Date())
         }
         return result
     }

@@ -46,6 +46,12 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     /// Stable across window refreshes and live batches; only replacing/retiming a track resets its sprites.
     private(set) var sourceRevision = UUID()
     private(set) var status = ""
+    /// One line naming where the displayed danmaku came from (自带 /
+    /// 自动匹配 · 源名 / 手动选择 / 导入 …), or how the source feed
+    /// ended when it delivered none. Empty while nothing is known yet;
+    /// the panel then shows `status` alone, as before. WebHTV's picker
+    /// shows the native route URL; this is Yingxia's equivalent word.
+    private(set) var sourceLine = ""
     private(set) var notice: PlayerNotice?
     /// The automatic flow's one on-screen word: a single capsule at the
     /// bottom of the picture, published only when a load reaches its
@@ -180,12 +186,23 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         showMatchBanner(lines.headline, detail: bannerDetail(lines.detail, count: count),
                         kind: count > 0 ? .success : .information)
     }
+    private func describeSource(_ line: String) {
+        if sourceLine != line { sourceLine = line }
+    }
     func sourceLoaded(count: Int) {
         guard !catalog.selection.hasExplicitChoice else { return }
         if count > 0 { sourceDelivered = true }
+        describeSource(count > 0 ? "弹幕来源：自带 · \(count) 条" : "弹幕来源：自带（本集无弹幕）")
         setStatus(count > 0 ? "已加载订阅弹幕 · \(count) 条" : "订阅没有返回弹幕",
                   kind: count > 0 ? .success : .information, onScreen: false)
         announceContextMatch(count: count)
+    }
+    /// The playing source's own feed answered with nothing, or the fetch
+    /// failed outright. Named only while no other track is on screen -
+    /// a later automatic match overwrites the line with its own source.
+    func sourceUnavailable(empty: Bool) {
+        guard !catalog.selection.hasExplicitChoice, !sourceDelivered, comments.isEmpty else { return }
+        describeSource(empty ? "弹幕来源：自带（本集无弹幕）" : "弹幕来源：自带（加载失败）")
     }
     var serviceParams: [String: JSONValue] {
         ["sessionId": .string(sessionID), "mediaVersion": .number(0), "timelineVersion": .number(Double(timelineVersion))]
@@ -302,7 +319,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         }
         guard !catalog.selection.hasExplicitChoice || (usesBuiltinSource && builtinChanged) || selectedSourceDisabled else { return }
         selectedCatalogSource = nil
-        comments = []; rawLiveComments = []; revision = UUID(); sourceRevision = UUID(); indexed = false; nativeManual = false
+        comments = []; rawLiveComments = []; revision = UUID(); sourceRevision = UUID(); indexed = false; nativeManual = false; sourceLine = ""
         if isLive { let params = serviceParams; Task { _ = try? await MobileMediaServices.call("live.stop", params) }; isLive = false }
         catalog.clear(keepingContext: true)
         catalog.selection = DanmakuTrackSelection()
@@ -363,7 +380,10 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
                 catalog.sourceSelected(); usesBuiltinSource = true
                 let count = try await prepare(["text": .string(text)], manual: false)
                 guard active == generation, !Task.isCancelled, catalog.enabled, !catalog.selection.hasExplicitChoice else { return }
-                if count > 0 { setStatus("订阅已自动推送弹幕 · \(count) 条", kind: .success, onScreen: false) }
+                if count > 0 {
+                    setStatus("订阅已自动推送弹幕 · \(count) 条", kind: .success, onScreen: false)
+                    describeSource("弹幕来源：订阅推送 · \(count) 条")
+                }
                 announceContextMatch(count: count)
                 return
             } catch {
@@ -401,6 +421,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
                         guard active == generation, !Task.isCancelled, catalog.enabled, !catalog.selection.hasExplicitChoice else { return }
                         if count > 0 {
                             setStatus("已自动匹配弹幕 · \(count) 条", kind: .success, onScreen: false)
+                            describeSource("弹幕来源：自动匹配 · \(source.name) · \(count) 条")
                             let lines = matchBannerLines(result: result, episodeNumber: number)
                             showMatchBanner(lines.headline, detail: bannerDetail(lines.detail, count: count))
                             return
@@ -440,6 +461,11 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         // miss, and a matched episode with zero comments is its own answer.
         // The panel keeps the detailed wording below; the picture gets one
         // banner: the failure word, the matched line, or the miss word.
+        if sourceLine.isEmpty {
+            describeSource(unauthorized || loadFailed || (failed && !answered)
+                ? "弹幕来源：自动匹配（加载失败）"
+                : matchedEmpty ? "弹幕来源：自动匹配（本集无弹幕）" : "弹幕来源：无（自动匹配未找到）")
+        }
         if unauthorized {
             setStatus("弹幕 API 未授权（401）：请检查 API 地址是否带 token", kind: .warning, onScreen: false)
             showMatchBanner("弹幕加载失败", kind: .warning)
@@ -467,6 +493,8 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             guard scope == generation, catalog.selection.ticket == ticket, ready, catalog.enabled,
                   !Task.isCancelled, NativeDanmakuCatalog.isEnabled(result.source) else { throw CancellationError() }
             let count = try await prepare(parameters, manual: true, source: result.source)
+            describeSource(count > 0 ? "弹幕来源：手动选择 · \(result.source.name) · \(count) 条"
+                                     : "弹幕来源：手动选择 · \(result.source.name)（无弹幕）")
             // A hand-picked load shares the picture with the automatic flow,
             // so its outcome takes the same single banner.
             let lines = matchBannerLines(result: result, episodeNumber: CatalogDanmakuMatcher.episodeNumber(episode.title))
@@ -495,6 +523,8 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         } else {
             count = try await prepare(["url": .string(url)], manual: true, source: source)
         }
+        describeSource(count > 0 ? "弹幕来源：记住的来源 · \(source.name) · \(count) 条"
+                                 : "弹幕来源：记住的来源 · \(source.name)（无弹幕）")
         // The remembered feed is a match like any other: name it in the banner
         // from the record's title and the source it came from.
         if let context = channel?.historyContext ?? catalog.context {
@@ -540,7 +570,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         usesBuiltinSource = false; selectedCatalogSource = nil; pendingCatalogSelection = nil; builtinEnabled = LocalDanmakuPreferences.builtinEnabled()
         sourceDelivered = false
         lastWindow = -1000; lastPosition = -1; timelineVersion = 0
-        lastTimelineRevision = -1; lastSampleWall = 0; liveSequence = 0; rawLiveComments = []; status = ""; notice = nil
+        lastTimelineRevision = -1; lastSampleWall = 0; liveSequence = 0; rawLiveComments = []; status = ""; sourceLine = ""; notice = nil
         matchBanner = nil; rememberedTitle = nil
         sessionID = ""; player = nil; channel = nil
         #if os(iOS)
@@ -558,6 +588,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             UserDefaults.standard.removeObject(forKey: key)
         }
         catalog.clear(keepingContext: true); comments = []; rawLiveComments = []; revision = UUID(); sourceRevision = UUID(); indexed = false; nativeManual = false; isLive = false
+        sourceLine = ""
         setStatus("已清除本集弹幕")
         let params = serviceParams
         Task { _ = try? await MobileMediaServices.call("live.stop", params) }
@@ -584,6 +615,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             liveSequence = 0
             rawLiveComments = []; comments = []; revision = UUID()
             liveEnabled = catalog.enabled; isLive = true; indexed = false; setStatus("正在连接实时弹幕")
+            describeSource("弹幕来源：实时弹幕")
         } else if let feed = descriptor.feed {
             // Build 71: since build 69 the stored feed is the canonical
             // form; the media service cannot fetch that scheme, so the
@@ -603,6 +635,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             do {
                 let count = try await prepare(["url": .string(target), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false)
                 if count > 0 { sourceDelivered = true }
+                describeSource(count > 0 ? "弹幕来源：自带 · \(count) 条" : "弹幕来源：自带（本集无弹幕）")
                 announceContextMatch(count: count)
             } catch {
                 // This path's failures used to leave no trace anywhere:
@@ -616,7 +649,8 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
         }
     }
     func prepareFeed(_ address: String, headers: [String: String] = [:]) async throws {
-        try await prepare(["url": .string(address), "headers": .object(headers.mapValues(JSONValue.string))], manual: true)
+        let count = try await prepare(["url": .string(address), "headers": .object(headers.mapValues(JSONValue.string))], manual: true)
+        describeSource(count > 0 ? "弹幕来源：手动地址 · \(count) 条" : "弹幕来源：手动地址（无弹幕）")
     }
     func restoreSource() async throws { catalog.selection = DanmakuTrackSelection(); catalog.beginMedia(channel?.id ?? ""); try await useSource() }
     func remember(result: NativeDanmakuCatalogResult, episode: NativeDanmakuCatalogEpisode) {
@@ -676,6 +710,7 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
             guard current() else { return .missed }
             if count > 0 {
                 setStatus("已按上次来源匹配弹幕 · \(count) 条", kind: .success, onScreen: false)
+                describeSource("弹幕来源：自动匹配 · \(source.name) · \(count) 条")
                 let lines = matchBannerLines(result: result, episodeNumber: number)
                 showMatchBanner(lines.headline, detail: bannerDetail(lines.detail, count: count))
                 return .loaded
@@ -702,7 +737,8 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     }
     func importData(_ data: Data) async throws {
         guard data.count <= 32 * 1024 * 1024 else { throw TVError.unsupported("弹幕文件超过 32 MB") }
-        try await prepare(["data": .string(data.base64EncodedString())], manual: true)
+        let count = try await prepare(["data": .string(data.base64EncodedString())], manual: true)
+        describeSource(count > 0 ? "弹幕来源：导入文件 · \(count) 条" : "弹幕来源：导入文件（无弹幕）")
     }
     @discardableResult private func prepare(_ input: [String: JSONValue], manual: Bool, source: NativeDanmakuCatalogSource? = nil) async throws -> Int {
         guard ready else { throw TVError.unsupported("播放器尚未准备完成") }

@@ -1449,6 +1449,11 @@ struct MobilePlayerView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("显示弹幕", isOn: $showsDanmaku)
                 Toggle("自动匹配弹幕", isOn: automaticDanmaku)
+                if !session.mediaEnhancements.sourceLine.isEmpty {
+                    Text(session.mediaEnhancements.sourceLine)
+                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
+                        .accessibilityIdentifier("player.danmaku.sourceLine")
+                }
                 Text(danmakuStatus).font(.system(size: 16)).foregroundStyle(.secondary)
                 if session.catalogDanmaku.automaticState == "unavailable" {
                     Button("重新加载弹幕") { session.catalogDanmaku.retryAutomatic() }.buttonStyle(.bordered)

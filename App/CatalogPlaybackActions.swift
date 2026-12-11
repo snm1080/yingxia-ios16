@@ -61,7 +61,7 @@ struct CatalogPlaybackActions: View {
                 .sheet(isPresented: $showsSkip) { WithPerceptionTracking { EpisodeSkipSettingsView(session: session).playerSheet() } }
                 .sheet(isPresented: $showsDanmaku) {
                     WithPerceptionTracking {
-                        CatalogDanmakuSettingsView(model: session.catalogDanmaku, channelName: channel.name).playerSheet()
+                        CatalogDanmakuSettingsView(model: session.catalogDanmaku, channelName: channel.name, enhancements: session.mediaEnhancements).playerSheet()
                     }
                 }
             }

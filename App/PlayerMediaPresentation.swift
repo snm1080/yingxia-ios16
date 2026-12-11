@@ -211,6 +211,10 @@ struct CompactPlayerInformationPanel: View {
                 // (pre-resolution) address gets its own copyable row.
                 summary("ID", channel.historyContext?.episodeID ?? channel.url.absoluteString)
                 field("原始地址", channel.url.absoluteString)
+                summary("弹幕", session.mediaEnhancements.sourceLine.hasPrefix("弹幕来源：")
+                    ? String(session.mediaEnhancements.sourceLine.dropFirst("弹幕来源：".count))
+                    : session.mediaEnhancements.sourceLine.isEmpty ? "未加载" : session.mediaEnhancements.sourceLine,
+                    copyable: false)
                 let info = session.engine.playbackInfo
                 summary("分辨率", info.width > 0 && info.height > 0 ? "\(info.width) × \(info.height)" : "探测中", copyable: false)
                 field("URL", session.currentPlaybackURL?.absoluteString ?? "")

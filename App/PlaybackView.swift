@@ -667,9 +667,19 @@ import IOKit.pwr_mgt
             // Same priority as the iOS session: the play result's own comment
             // feed first (fetched now, while its worker is alive), the
             // registered Bilibili track as its silent fallback.
-            var supplied = await MediaDanmakuRegistry.descriptor(for: channel.url)?.suppliedComments()
+            let descriptor = MediaDanmakuRegistry.descriptor(for: channel.url)
+            let outcome = await descriptor?.suppliedOutcome()
+            var supplied = outcome?.comments
             if supplied == nil { supplied = await DanmakuSource.comments(for: channel.url) }
-            if let comments = supplied, self.generation == activeGeneration { self.sourceDanmaku = comments }
+            if self.generation == activeGeneration {
+                if let comments = supplied {
+                    self.sourceDanmaku = comments
+                    self.mediaEnhancements.sourceLoaded(count: comments.count)
+                } else if let outcome, descriptor?.feed != nil {
+                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
+                    else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+                }
+            }
         }
     }
     private func configure(_ channel: Channel, url: URL, generation activeGeneration: UUID) {
@@ -1521,10 +1531,18 @@ extension PlaybackSession {
         watch(upcoming.item, channel: channel, url: upcoming.prepared.url, generation: activeGeneration)
         if DanmakuSource.has(channel.url) || MediaDanmakuRegistry.descriptor(for: channel.url)?.feed != nil {
             Task { [weak self] in
-                var supplied = await MediaDanmakuRegistry.descriptor(for: channel.url)?.suppliedComments()
+                let descriptor = MediaDanmakuRegistry.descriptor(for: channel.url)
+                let outcome = await descriptor?.suppliedOutcome()
+                var supplied = outcome?.comments
                 if supplied == nil { supplied = await DanmakuSource.comments(for: channel.url) }
-                guard let comments = supplied, let self, self.generation == activeGeneration else { return }
-                self.sourceDanmaku = comments
+                guard let self, self.generation == activeGeneration else { return }
+                if let comments = supplied {
+                    self.sourceDanmaku = comments
+                    self.mediaEnhancements.sourceLoaded(count: comments.count)
+                } else if let outcome, descriptor?.feed != nil {
+                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
+                    else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+                }
             }
         }
         advanced = channel
