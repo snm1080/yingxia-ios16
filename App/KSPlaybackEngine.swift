@@ -28,9 +28,11 @@ struct KSPlaybackSubtitleBitmap: Identifiable, Equatable {
     let image: UIImage
     let origin: CGPoint
     let canvasSize: CGSize
+    var isPGS = false
+    var isASS = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.id == rhs.id && lhs.image === rhs.image && lhs.origin == rhs.origin && lhs.canvasSize == rhs.canvasSize
+        lhs.id == rhs.id && lhs.image === rhs.image && lhs.origin == rhs.origin && lhs.canvasSize == rhs.canvasSize && lhs.isPGS == rhs.isPGS && lhs.isASS == rhs.isASS
     }
 }
 
@@ -39,35 +41,50 @@ struct KSPlaybackSubtitleBitmap: Identifiable, Equatable {
 private final class KSExternalSubtitleDocument {
     let document: SubtitleDocument
     var timing: SubtitleTiming
-    private let cues: [SubtitlePart]
-    private let reach: [Double]
+    private let plain: Index
+    private lazy var authored: Index = {
+        guard let text = document.sourceText else { return plain }
+        let parser = AssParse(), scanner = Scanner(string: text)
+        _ = scanner.scanCharacters(from: .controlCharacters)
+        guard parser.canParse(scanner: scanner) else { return plain }
+        let parts = parser.parse(scanner: scanner)
+        return parts.isEmpty ? plain : Index(parts)
+    }()
+
     init(_ document: SubtitleDocument, timing: SubtitleTiming) {
-        self.document = document; self.timing = timing
-        var parts: [SubtitlePart] = []
-        if document.format.isStyled, let text = document.sourceText {
-            let parser = AssParse(), scanner = Scanner(string: text)
-            _ = scanner.scanCharacters(from: .controlCharacters)
-            if parser.canParse(scanner: scanner) { parts = parser.parse(scanner: scanner) }
-        }
-        if parts.isEmpty {
-            parts = document.cues.map { SubtitlePart(Double($0.start) / 1_000_000, Double($0.end) / 1_000_000, $0.text) }
-        }
-        cues = parts.sorted { $0.start < $1.start }
-        var latest = -Double.infinity
-        reach = cues.map { latest = max(latest, $0.end); return latest }
+        self.document = document
+        self.timing = timing
+        plain = Index(document.cues.map { SubtitlePart(Double($0.start) / 1_000_000, Double($0.end) / 1_000_000, $0.text) })
     }
-    func parts(at time: Double) -> [SubtitlePart] {
-        var low = 0, high = cues.count
-        while low < high {
-            let middle = (low + high) / 2
-            if cues[middle].start <= time { low = middle + 1 } else { high = middle }
+
+    func parts(at time: Double, attributedFallback: Bool = false) -> [SubtitlePart] {
+        let index = attributedFallback && document.format.isStyled ? authored : plain
+        return index.parts(at: time)
+    }
+
+    private struct Index {
+        let cues: [SubtitlePart]
+        let reach: [Double]
+
+        init(_ parts: [SubtitlePart]) {
+            cues = parts.sorted { $0.start < $1.start }
+            var latest = -Double.infinity
+            reach = cues.map { latest = max(latest, $0.end); return latest }
         }
-        var index = low - 1, result: [SubtitlePart] = []
-        while index >= 0, reach[index] > time {
-            if cues[index].end > time { result.append(cues[index]) }
-            index -= 1
+
+        func parts(at time: Double) -> [SubtitlePart] {
+            var low = 0, high = cues.count
+            while low < high {
+                let middle = (low + high) / 2
+                if cues[middle].start <= time { low = middle + 1 } else { high = middle }
+            }
+            var index = low - 1, result: [SubtitlePart] = []
+            while index >= 0, reach[index] > time {
+                if cues[index].end > time { result.append(cues[index]) }
+                index -= 1
+            }
+            return result.reversed()
         }
-        return result.reversed()
     }
 }
 
@@ -128,10 +145,12 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     private(set) var subtitleImages: [UIImage] = []
     private(set) var subtitleBitmaps: [KSPlaybackSubtitleBitmap] = []
     private(set) var subtitleStyledParts: [SubtitlePart] = []
+    private(set) var subtitleASSRendered = false
     private(set) var secondarySubtitleLines: [String] = []
     private(set) var secondarySubtitleImages: [UIImage] = []
     private(set) var secondarySubtitleBitmaps: [KSPlaybackSubtitleBitmap] = []
     private(set) var secondarySubtitleStyledParts: [SubtitlePart] = []
+    private(set) var secondarySubtitleASSRendered = false
     private(set) var bytesRead: Int64 = 0
     private(set) var bitrate: Double = 0
     private(set) var frameRate: Double = 0
@@ -158,6 +177,11 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     var pictureInPictureSubtitleProvider: ((Double) -> (primary: PlayerSubtitlePresentation, secondary: PlayerSubtitlePresentation))?
     private(set) var renderingRevision = UUID()
     var renderView: UIView? { externalHost == nil ? core?.view : nil }
+    /// Read by the enhancement panel on its one-second refresh, without adding
+    /// renderer statistics to the high-frequency playback observation clock.
+    var videoEnhancementStatus: KSNativeVideoEnhancementStatus? {
+        (core?.videoOutput as? MetalPlayView)?.nativeEnhancementStatus
+    }
     var pipController: AVPictureInPictureController? { pipPresenter?.controller ?? core?.pipController }
     var pictureInPictureActive: Bool { pipController?.isPictureInPictureActive == true }
     var inputRevision: UUID { openID }
@@ -204,6 +228,8 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     @PerceptionIgnored private var subtitlePolicy = SubtitleTrackSelection()
     @PerceptionIgnored private var externalSubtitleDocuments: [String: KSExternalSubtitleDocument] = [:]
     @PerceptionIgnored private var externalSubtitleOrder: [String] = []
+    @PerceptionIgnored private let primaryASSRenderer = LibASSSubtitleRenderer()
+    @PerceptionIgnored private let secondaryASSRenderer = LibASSSubtitleRenderer()
     @PerceptionIgnored private var pendingTrackSelections: [(KSPlaybackTrack.Kind, String?)] = []
     @PerceptionIgnored private var wantsPlaying = false
     @PerceptionIgnored private var failedVideo = false
@@ -280,6 +306,12 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                       self.decoderDiagnosticCount < 4 else { return }
                 self.decoderDiagnosticCount += 1
                 Diagnostics.shared.record(.warning, "player.decoder", "error=\(PlaybackFailureDiagnostics.codes(error)) \(self.failureDiagnostic)")
+            }
+        }
+        options.onDolbyDiagnostic = { @Sendable [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self, self.mediaID == mediaID, self.openID == activeOpen else { return }
+                Diagnostics.shared.record(.info, "player.dolby", message)
             }
         }
         options.hardwareDecode = decoder != "software"
@@ -374,6 +406,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         isReady = false; paused = true; buffering = false; wantsPlaying = false; hasPicture = false
         hasPresentedPicture = false
         externalSubtitleDocuments = [:]; externalSubtitleOrder = []
+        primaryASSRenderer.reset(); secondaryASSRenderer.reset()
         tracks = []; chapters = []; clearSubtitleOutput()
         if presentationSize.width > 0, presentationSize.height > 0 { lastPresentationSize = presentationSize }
         presentationSize = .zero
@@ -453,9 +486,10 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if let core { sampleSubtitles(core, at: time) }
         let values = pictureInPictureSubtitleProvider?(time)
         return (values?.primary ?? PlayerSubtitlePresentation(lines: subtitleLines, styledParts: subtitleStyledParts,
-                    sourceTime: subtitleSourceTime, bitmaps: subtitleBitmaps),
+                    sourceTime: subtitleSourceTime, bitmaps: subtitleBitmaps, rendersASS: subtitleASSRendered),
                 values?.secondary ?? PlayerSubtitlePresentation(lines: secondarySubtitleLines, styledParts: secondarySubtitleStyledParts,
-                    sourceTime: secondarySubtitleSourceTime, bitmaps: secondarySubtitleBitmaps), SubtitleStyle.load())
+                    sourceTime: secondarySubtitleSourceTime, bitmaps: secondarySubtitleBitmaps,
+                    rendersASS: secondarySubtitleASSRendered), SubtitleStyle.load())
     }
     func setMuted(_ value: Bool) { muted = value; core?.isMuted = value || audioOff }
     func setVolume(_ value: Float) { volume = min(1, max(0, value)); core?.playbackVolume = volume }
@@ -739,18 +773,22 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             if info.subtitleID == pair.primary { primary = parts; primaryTime = time - info.delay }
             else if info.subtitleID == pair.secondary { secondary = parts; secondaryTime = time - info.delay }
         }
-        // Primary external documents belong to SubtitleCues, which preserves its authored ASS
-        // rendering and timing. Only the secondary external slot is rendered by this engine.
+        // External text keeps SubtitleCues' controls; full ASS uses the same
+        // authored bitmap renderer in both slots and in PiP.
+        if let id = pair.primary, let external = externalSubtitleDocuments[id] {
+            primaryTime = Double(external.timing.source(at: pictureTime)) / 1_000_000
+        }
         if let id = pair.secondary, let external = externalSubtitleDocuments[id] {
             secondaryTime = Double(external.timing.source(at: pictureTime)) / 1_000_000
-            secondary = external.parts(at: secondaryTime)
         }
-        func bitmaps(_ parts: [SubtitlePart]) -> [KSPlaybackSubtitleBitmap] {
-            parts.enumerated().compactMap { index, part in
+        func bitmaps(_ parts: [SubtitlePart], trackID: String?) -> [KSPlaybackSubtitleBitmap] {
+            let codec = subtitleTracks.first { String($0.trackID) == trackID }.flatMap { ($0 as? FFmpegAssetTrack)?.codecName.lowercased() }
+            let isPGS = codec == "hdmv_pgs_subtitle" || codec == "pgs"
+            return parts.enumerated().compactMap { index, part in
                 let canvas = part.canvasSize
                 let validCanvas = canvas.width.isFinite && canvas.height.isFinite && canvas.width > 0 && canvas.height > 0
                 return part.image.map { KSPlaybackSubtitleBitmap(id: index, image: $0, origin: part.origin,
-                    canvasSize: validCanvas ? canvas : presentationSize) }
+                    canvasSize: validCanvas ? canvas : presentationSize, isPGS: isPGS) }
             }
         }
         func isASS(_ id: String?) -> Bool {
@@ -759,6 +797,29 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                   let codec = (track as? FFmpegAssetTrack)?.codecName.lowercased() else { return false }
             return codec == "ass" || codec == "ssa"
         }
+        let overrideASS = SubtitleStyle.load().overrideAssStyle
+        func renderASS(_ renderer: LibASSSubtitleRenderer, id: String?, time: Double) -> [KSPlaybackSubtitleBitmap]? {
+            guard !overrideASS, let id, isASS(id) else { renderer.reset(); return nil }
+            if let external = externalSubtitleDocuments[id] {
+                return renderer.render(document: external.document, time: time, pictureSize: presentationSize)
+            }
+            guard let track = subtitleTracks.first(where: { String($0.trackID) == id }) as? FFmpegAssetTrack else {
+                renderer.reset(); return nil
+            }
+            return renderer.render(track: track, time: time, pictureSize: presentationSize)
+        }
+        let primaryASS = renderASS(primaryASSRenderer, id: pair.primary, time: primaryTime)
+        let secondaryASS = renderASS(secondaryASSRenderer, id: pair.secondary, time: secondaryTime)
+        // Text for translation and style overrides comes from the parsed plain cues. Build
+        // attributed fallback only if libass could not open an authored external track.
+        if let id = pair.primary, let external = externalSubtitleDocuments[id] {
+            primary = external.parts(at: primaryTime, attributedFallback: !overrideASS && primaryASS == nil)
+        }
+        if let id = pair.secondary, let external = externalSubtitleDocuments[id] {
+            secondary = external.parts(at: secondaryTime, attributedFallback: !overrideASS && secondaryASS == nil)
+        }
+        if subtitleASSRendered != (primaryASS != nil) { subtitleASSRendered = primaryASS != nil }
+        if secondarySubtitleASSRendered != (secondaryASS != nil) { secondarySubtitleASSRendered = secondaryASS != nil }
         let primarySnapshot = KSPlaybackSubtitleOutputSnapshot(trackID: pair.primary, pictureSize: presentationSize,
                                                               styled: isASS(pair.primary), parts: primary)
         let secondarySnapshot = KSPlaybackSubtitleOutputSnapshot(trackID: pair.secondary, pictureSize: presentationSize,
@@ -775,7 +836,6 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if primarySnapshot != primarySubtitleOutputSnapshot {
             subtitleLines = SubtitleStyle.lines(primary.compactMap { $0.text?.string })
             subtitleImages = primary.compactMap(\.image)
-            subtitleBitmaps = bitmaps(primary)
             // KS SubtitlePart equality compares only start/end. A replacement
             // ASS cue can have the same times but a different styled text/image.
             if primarySnapshot.styled || !subtitleStyledParts.isEmpty {
@@ -786,15 +846,22 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if secondarySnapshot != secondarySubtitleOutputSnapshot {
             secondarySubtitleLines = SubtitleStyle.lines(secondary.compactMap { $0.text?.string })
             secondarySubtitleImages = secondary.compactMap(\.image)
-            secondarySubtitleBitmaps = bitmaps(secondary)
             if secondarySnapshot.styled || !secondarySubtitleStyledParts.isEmpty {
                 withMutation(keyPath: \.secondarySubtitleStyledParts) { secondarySubtitleStyledParts = secondarySnapshot.styled ? secondary : [] }
             }
             secondarySubtitleOutputSnapshot = secondarySnapshot
         }
+        // libass's change detector owns animated frames, independently of the
+        // attributed fallback's cue identity (karaoke/clip/transform may change
+        // while every SubtitlePart remains identical).
+        let mainImages = primaryASS ?? bitmaps(primary, trackID: pair.primary)
+        let secondImages = secondaryASS ?? bitmaps(secondary, trackID: pair.secondary)
+        if subtitleBitmaps != mainImages { subtitleBitmaps = mainImages }
+        if secondarySubtitleBitmaps != secondImages { secondarySubtitleBitmaps = secondImages }
     }
     private func clearSubtitleOutput() {
         primarySubtitleOutputSnapshot = nil; secondarySubtitleOutputSnapshot = nil
+        subtitleASSRendered = false; secondarySubtitleASSRendered = false
         subtitleSourceTime = 0; secondarySubtitleSourceTime = 0
         subtitleLines = []; subtitleImages = []; subtitleBitmaps = []; subtitleStyledParts = []
         secondarySubtitleLines = []; secondarySubtitleImages = []; secondarySubtitleBitmaps = []; secondarySubtitleStyledParts = []

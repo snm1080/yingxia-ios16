@@ -12,6 +12,7 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     // 是否无缝循环
     var isLoopModel: Bool { get set }
     var isEndOfFile: Bool { get set }
+    var isDecoderDrained: Bool { get }
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
     func seek(time: TimeInterval)
@@ -47,6 +48,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     var isEndOfFile: Bool = false
+    var isDecoderDrained: Bool {
+        guard isEndOfFile, state == .decoding || state == .finished else { return false }
+        return !decoderMap.values.contains { ($0 as? VideoToolboxDecode)?.hasPendingFrames == true }
+    }
     var packetCount: Int { 0 }
     var packetByteCount: Int64 { 0 }
     var loadedTime: TimeInterval { TimeInterval(frameCount) / TimeInterval(fps) }
@@ -101,7 +106,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func putPacket(packet: Packet) {
-        let generation = outputRenderQueue.generation
+        let generation = packet.decodeGeneration ?? outputRenderQueue.generation
+        guard outputRenderQueue.generation == generation else { return }
         packet.decodeGeneration = generation
         if state == .flush {
             decoderMap.values.forEach { $0.doFlushCodec() }
@@ -115,7 +121,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     func getOutputRender(where predicate: ((Frame, Int) -> Bool)?) -> Frame? {
         let outputFecthRender = outputRenderQueue.pop(where: predicate)
         if outputFecthRender == nil {
-            if state == .finished, frameCount == 0 {
+            if isDecoderDrained, frameCount == 0 {
                 delegate?.codecDidFinished(track: self)
             }
         }
@@ -137,24 +143,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     private var lastPacketBytes = Int32(0)
     private var lastPacketSeconds = Double(-1)
     var bitrate = Double(0)
-    #if DEBUG
-    private let diagnosticLock = NSLock()
-    private var diagnosticGeneration: UInt64?
-    private var diagnosticCounts: [String: Int] = [:]
-    private var diagnosticTrace = ""
-    var decodeDiagnostic: String { diagnosticLock.withLock { diagnosticTrace } }
-    private func traceDecode(_ event: String, generation: UInt64, detail: @autoclosure () -> String) {
-        diagnosticLock.withLock {
-            if diagnosticGeneration != generation {
-                diagnosticGeneration = generation; diagnosticCounts = [:]; diagnosticTrace = "g=\(generation)"
-            }
-            let count = diagnosticCounts[event, default: 0]
-            guard count < (event == "in" ? 8 : 3) else { return }
-            diagnosticCounts[event] = count + 1
-            diagnosticTrace += ";\(event)=\(detail())"
-        }
-    }
-    #endif
     fileprivate func doDecode(packet: Packet) {
         let generation = packet.decodeGeneration ?? outputRenderQueue.generation
         if packet.isKeyFrame, packet.assetTrack.mediaType != .subtitle {
@@ -174,11 +162,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         let decoder = decoderLock.withLock {
             ownedDecoders.value(for: packet.assetTrack.trackID, default: makeDecode(assetTrack: packet.assetTrack))
         }
-        #if DEBUG
-        if mediaType == .video {
-            traceDecode("in", generation: generation, detail: "\(packet.seconds)/\(packet.corePacket?.pointee.flags ?? 0)/\(type(of: decoder))")
-        }
-        #endif
 //        var startTime = CACurrentMediaTime()
         decoder.decodeFrame(from: packet) { [weak self] result in
             guard let self else {
@@ -199,23 +182,16 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 if let frame = frame as? Frame {
                     let timestamp = frame.timestamp + frame.duration
                     let endTime = frame.timebase.cmtime(for: timestamp).seconds
-                    #if DEBUG
-                    if self.mediaType == .video {
-                        self.traceDecode("out", generation: generation, detail: "\(frame.timebase.cmtime(for: frame.timestamp).seconds)/limit=\(self.seekTime)")
-                    }
-                    #endif
                     self.outputRenderQueue.push(frame, generation: generation) {
                         guard self.state != .flush, self.state != .closed, self.state != .failed,
                               self.isCurrentDecoder(decoder, trackID: packet.assetTrack.trackID) else { return false }
                         if self.seekTime > 0 {
                             guard timestamp > 0, endTime >= self.seekTime else { return false }
-                            self.seekTime = 0
+                            // VT does not promise callbacks in display order.
+                            // Retain this generation's lower bound so a late
+                            // pre-target B picture cannot follow an accepted P
+                            // picture back into the seek's new output queue.
                         }
-                        #if DEBUG
-                        if self.mediaType == .video {
-                            self.traceDecode("accepted", generation: generation, detail: "\(frame.timebase.cmtime(for: frame.timestamp).seconds)")
-                        }
-                        #endif
                         return true
                     }
                     self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
@@ -239,11 +215,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                         self.options.onVideoDecoderError?(NSError(domain: failure.domain, code: failure.code, userInfo: details))
                     }
                     if decoder is VideoToolboxDecode, !packet.assetTrack.requiresNativeDolbyVision {
-                        // Deliberate local deviation (see Vendor/KSPlayer/UPSTREAM.md):
-                        // on the user's A12/iOS 16.6 the native VT decoder can trip on
-                        // streams that FFmpeg's VT hwaccel handles fine, and build 23's
-                        // behavior was proven on-device, so the replacement inherits
-                        // options and may use VideoToolbox hwaccel.
+                        // Local deviation (build 25, Sam-approved): omit
+                        // hardwareDecode:false so the replacement may use
+                        // VideoToolbox hwaccel; disabling it caused permanent
+                        // software decode (~99% CPU on 4K60) on A12/iOS 16.6.
                         let replacement = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options)
                         var replaced = false
                         let changed = self.outputRenderQueue.perform(ifGeneration: generation) {
@@ -296,6 +271,11 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 }
 
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
+    private let ordersNativeVideoPTS: Bool
+    override var isEndOfFile: Bool {
+        didSet { if isEndOfFile { packetQueue.wake() } }
+    }
+    override var isDecoderDrained: Bool { state == .finished }
     private let operationQueue = OperationQueue()
     private var decodeOperation: BlockOperation!
     private let decoderWorkLock = NSLock()
@@ -319,8 +299,10 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
     var packetQueue = AsyncPlayerItemTrack<Frame>.makePacketQueue()
+    var decodeCatchUpClock: (() -> TimeInterval?)?
+    var onDroppedPackets: ((Int) -> Void)?
     override var packetCount: Int { packetQueue.count }
-    override var packetByteCount: Int64 { packetQueue.byteCount }
+    override var packetByteCount: Int64 { packetQueue.byteCount + (loopPacketQueue?.byteCount ?? 0) }
     override var loadedTime: TimeInterval { packetQueue.bufferedDuration + super.loadedTime }
     private static func makePacketQueue() -> CircularBuffer<Packet> {
         CircularBuffer<Packet>(sizeOf: { Int64($0.size) }, durationOf: { packet in
@@ -349,6 +331,8 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     required init(mediaType: AVFoundation.AVMediaType, frameCapacity: UInt8, options: KSOptions) {
+        ordersNativeVideoPTS = mediaType == .video && !options.isLiveStreaming &&
+            options.formatName.split(separator: ",").contains { $0 == "mov" || $0 == "mp4" }
         super.init(mediaType: mediaType, frameCapacity: frameCapacity, options: options)
         operationQueue.name = "KSPlayer_" + mediaType.rawValue
         operationQueue.maxConcurrentOperationCount = 1
@@ -357,12 +341,15 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
 
     override func putPacket(packet: Packet) {
         guard state != .failed, state != .closed else { return }
-        packet.decodeGeneration = outputRenderQueue.generation
-        if isLoopModel {
-            loopPacketQueue?.push(packet)
-        } else {
-            packetQueue.push(packet)
+        let generation = packet.decodeGeneration ?? outputRenderQueue.generation
+        guard outputRenderQueue.generation == generation else { return }
+        packet.decodeGeneration = generation
+        guard let destination = isLoopModel ? loopPacketQueue : packetQueue else { return }
+        if ordersNativeVideoPTS, packet.needsNativePresentationOrder, let timeline = destination.videoPresentationTimeline {
+            packet.nativePresentationTimeline = timeline
+            packet.nativePresentationRun = timeline.inputRun(for: packet.nativePresentationDTS)
         }
+        destination.push(packet)
     }
 
     override func decode() {
@@ -402,7 +389,16 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 outputRenderQueue.perform(ifGeneration: generation) { self.state = .decoding }
             case .decoding:
                 if isEndOfFile, packetQueue.count == 0 {
-                    state = .finished
+                    let generation = outputRenderQueue.generation
+                    // Native callbacks may still own the final submitted
+                    // pictures. Publish EOF only after they have reached the
+                    // output queue; a concurrent seek/close keeps its state.
+                    for case let decoder as VideoToolboxDecode in decoderMap.values {
+                        decoder.drainFrames()
+                    }
+                    outputRenderQueue.perform(ifGeneration: generation) {
+                        if self.state == .decoding, self.isEndOfFile { self.state = .finished }
+                    }
                 } else {
                     let queuedPacket = packetQueue.pop(wait: true)
                     // pop has released the packet queue lock before notifying
@@ -422,12 +418,54 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                         guard outputRenderQueue.perform(ifGeneration: generation, { self.state = .decoding }) else { continue }
                     }
                     guard state == .decoding, outputRenderQueue.generation == generation else { continue }
+                    let currentPacket = catchUpToQueuedKeyframe(from: packet, generation: generation)
                     autoreleasepool {
-                        doDecode(packet: packet)
+                        doDecode(packet: currentPacket)
                     }
                 }
             }
         }
+    }
+
+    /// When a pure I/P ultra-high-rate video stream (such as 8K120) exceeds the
+    /// hardware decoder's frame-rate ceiling, skipping stale non-keyframe packets
+    /// directly to an already-queued clean keyframe on the sole decode worker
+    /// keeps audio synchronized and prevents 128 MiB packet-budget starvation.
+    private func catchUpToQueuedKeyframe(from packet: Packet, generation: UInt64) -> Packet {
+        guard mediaType == .video,
+              !packet.isKeyFrame,
+              !isLoopModel,
+              packet.assetTrack.codecpar.video_delay == 0,
+              packet.seconds.isFinite,
+              packet.seconds >= seekTime,
+              let clock = decodeCatchUpClock?(),
+              clock.isFinite
+        else { return packet }
+        let fps = packet.assetTrack.nominalFrameRate
+        let maxDimension = max(packet.assetTrack.codecpar.width, packet.assetTrack.codecpar.height)
+        guard fps.isFinite, (fps > 65 && maxDimension >= 3840) || (fps > 45 && maxDimension >= 7000) else {
+            return packet
+        }
+        let lag = clock - packet.seconds
+        let threshold = outputRenderQueue.count == 0 ? 0.15 : 0.25
+        guard lag >= threshold,
+              let caughtUp = packetQueue.skipToLatest(where: { candidate in
+                  guard candidate.decodeGeneration == generation,
+                        candidate.isKeyFrame,
+                        candidate.seconds.isFinite,
+                        candidate.seconds > packet.seconds,
+                        candidate.seconds <= clock + 0.04,
+                        let raw = candidate.corePacket?.pointee,
+                        raw.flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT) == 0,
+                        raw.pts != .min
+                  else { return false }
+                  return true
+              }) else {
+            return packet
+        }
+        onDroppedPackets?(caughtUp.skipped + 1)
+        packetCapacityChanged?()
+        return caughtUp.item
     }
 
     override func seek(time: TimeInterval) {

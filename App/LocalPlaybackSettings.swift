@@ -64,6 +64,8 @@ struct LocalAdSettingsView: View {
 
 #if os(iOS)
 struct LocalPlayerSettingsView: View {
+    @AppStorage(VideoEnhancement.upscaleKey) private var upscalesVideo = false
+    @AppStorage(VideoEnhancement.smoothKey) private var smoothsVideo = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     @AppStorage("local.playback.osd") private var showsOSD = true
     @AppStorage("local.playback.osd.title") private var osdTitle = true
@@ -77,6 +79,10 @@ struct LocalPlayerSettingsView: View {
             SettingsGroup(title: "播放信息") {
                 Toggle("播放屏显", isOn: $showsOSD)
                 Toggle("显示视频技术信息", isOn: $showsPlaybackInfo)
+            }
+            SettingsGroup(title: "画面增强", footer: VideoEnhancement.note) {
+                Toggle(VideoEnhancement.smoothTitle, isOn: $smoothsVideo).disabled(!VideoEnhancement.canSmooth)
+                Toggle(VideoEnhancement.upscaleTitle, isOn: $upscalesVideo).disabled(!VideoEnhancement.canUpscale)
             }
             SettingsGroup(title: "屏显内容", footer: "每一项单独显隐；「播放屏显」关闭时整体隐藏。") {
                 Toggle("标题", isOn: $osdTitle)

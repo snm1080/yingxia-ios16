@@ -112,6 +112,11 @@ open class KSOptions {
     public var onVideoDecoderFailed: ((String) -> Void)?
     /// Structured native error before fallback/terminal notification, without input URLs.
     public var onVideoDecoderError: ((NSError) -> Void)?
+    /// Bounded Dolby reader diagnostics containing only stages, timings and counts.
+    public var onDolbyDiagnostic: ((String) -> Void)?
+    /// Original Blu-ray absolute media timestamp to an indexed M2TS position. This
+    /// callback executes only on the demux worker and never on the UI thread.
+    public var dolbySeekPosition: ((TimeInterval, @escaping @Sendable () -> Bool) -> Int64?)?
     /// A recovery keeps the selected stream in both ordinary and companion inputs.
     public var preferredAudioTrackID: Int32?
     public var hardwareDecode = KSOptions.hardwareDecode
@@ -223,7 +228,8 @@ open class KSOptions {
     }
 
     // 缓冲算法函数
-    open func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool) -> LoadingState {
+    open func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool,
+                       underMemoryPressure: Bool = false) -> LoadingState {
         let packetCount = capacitys.map(\.packetCount).min() ?? 0
         let frameCount = capacitys.map(\.frameCount).min() ?? 0
         let isEndOfFile = capacitys.allSatisfy(\.isEndOfFile)
@@ -233,12 +239,20 @@ open class KSOptions {
             if capacity.isEndOfFile && capacity.packetCount == 0 {
                 return true
             }
-            guard capacity.frameCount >= 2 else {
+            // Under the compressed-packet ceiling, a full video ring may
+            // prevent demux from reaching a second audio frame. Consume the
+            // valid output already present in every required stream so those
+            // queues can drain; an empty stream still cannot start playback.
+            guard capacity.frameCount >= (underMemoryPressure ? 1 : 2) else {
                 return false
             }
             if capacity.isEndOfFile {
                 return true
             }
+            // A high-bitrate source may need more than the emergency byte
+            // ceiling for five seconds. Once every required stream has decoded
+            // output, consume it so the bounded demux queue can make progress.
+            if underMemoryPressure { return true }
             if (syncDecodeVideo && capacity.mediaType == .video) || (syncDecodeAudio && capacity.mediaType == .audio) {
                 return true
             }
@@ -248,7 +262,7 @@ open class KSOptions {
                     if isFirst {
                         return true
                     } else {
-                        return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
+                        return capacity.loadedTime >= min(1.0, self.preferredForwardBufferDuration / 2)
                     }
                 }
             }
@@ -294,8 +308,19 @@ open class KSOptions {
         return tracks.firstIndex { $0.trackID == preferredAudioTrackID }
     }
 
-    open func videoFrameMaxCount(fps _: Float, naturalSize _: CGSize, isLive: Bool) -> UInt8 {
-        isLive ? 4 : 16
+    open func videoFrameMaxCount(fps _: Float, naturalSize: CGSize, isLive: Bool) -> UInt8 {
+        let maximum = isLive ? 4 : 16
+        let pixels = Double(naturalSize.width) * Double(naturalSize.height)
+        guard naturalSize.width.isFinite, naturalSize.height.isFinite,
+              naturalSize.width > 0, naturalSize.height > 0, pixels.isFinite else { return UInt8(maximum) }
+        // 10-bit 4:2:0 uses 16-bit planes (about three bytes per pixel).
+        // A fixed sixteen-picture 8K queue alone retains about 1.5 GiB.
+        // Choose powers of two because CircularBuffer rounds capacity up.
+        // Two frames remain the minimum needed by initial readiness.
+        let budget = 256.0 * 1024 * 1024
+        var count = maximum
+        while count > 2, Double(count) * pixels * 3 > budget { count /= 2 }
+        return UInt8(count)
     }
 
     open func audioFrameMaxCount(fps: Float, channelCount: Int) -> UInt8 {
@@ -535,6 +560,9 @@ open class KSOptions {
 //            return 1
 //        }
     }
+
+    /// Provider-declared or positively identified root format for suffixless playlists and selected disc titles.
+    public var inputFormat: String?
 
     open func process(url _: URL) -> AbstractAVIOContext? {
         nil

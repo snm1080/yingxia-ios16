@@ -12,9 +12,12 @@ public struct PlaybackCacheTimeline: Sendable {
     public let points: [Point]
     public let duration: Double?
     public let timeOrigin: Double
-    public init(resourceID: String, points: [Point], duration: Double? = nil, timeOrigin: Double = 0) {
+    let observed: [Segment]
+    public init(resourceID: String, points: [Point], duration: Double? = nil, timeOrigin: Double = 0,
+                observed: [Segment] = []) {
         self.resourceID = resourceID; self.points = points
         self.duration = duration; self.timeOrigin = timeOrigin
+        self.observed = observed
     }
 
     public struct Segment: Sendable {
@@ -43,10 +46,10 @@ public struct PlaybackCacheTimeline: Sendable {
             var points: [Point] = []
             var previous: Point?
             for point in index.points {
-                guard point.position >= 0, point.time.isFinite else { return [] }
+                guard point.position >= 0, point.time.isFinite else { points.removeAll(); break }
                 if let last = previous {
-                    guard point.position >= last.position, point.time >= last.time else { return [] }
-                    if point.position == last.position || point.time == last.time {
+                    guard point.position >= last.position, point.time >= last.time else { points.removeAll(); break }
+                    if point.position == last.position {
                         previous = point
                         continue
                     }
@@ -56,16 +59,31 @@ public struct PlaybackCacheTimeline: Sendable {
             var byteIndex = 0
             for offset in 1..<max(1, points.count) {
                 let left = points[offset - 1], right = points[offset]
-                guard left.position >= 0, right.position > left.position,
-                      left.time.isFinite, right.time.isFinite, right.time > left.time else { return [] }
+                guard right.time > left.time else { continue }
                 while byteIndex < bytes.count && bytes[byteIndex].upperBound <= left.position { byteIndex += 1 }
                 guard byteIndex < bytes.count else { break }
                 guard right.time > 0, bytes[byteIndex].lowerBound <= left.position,
                       bytes[byteIndex].upperBound >= right.position else { continue }
-                let start = max(0, left.time)
+                let start = max(0, left.time), end = min(index.duration ?? .greatestFiniteMagnitude, right.time)
+                guard end > start else { continue }
                 if let last = ranges.last, last.upperBound == start {
-                    ranges[ranges.count - 1] = last.lowerBound...right.time
-                } else { ranges.append(start...right.time) }
+                    ranges[ranges.count - 1] = last.lowerBound...end
+                } else { ranges.append(start...end) }
+            }
+            // These pairs were actually read within the same demux epoch.
+            // A backwards seek can leave them in a different order from the file.
+            for segment in index.observed {
+                var low = 0, high = bytes.count
+                while low < high {
+                    let middle = low + (high - low) / 2
+                    if bytes[middle].upperBound <= segment.bytes.lowerBound { low = middle + 1 }
+                    else { high = middle }
+                }
+                guard low < bytes.count, bytes[low].lowerBound <= segment.bytes.lowerBound,
+                      bytes[low].upperBound >= segment.bytes.upperBound else { continue }
+                let start = max(0, segment.time.lowerBound)
+                let end = min(index.duration ?? .greatestFiniteMagnitude, segment.time.upperBound)
+                if end > start { ranges.append(start...end) }
             }
             // Fragment boundaries come from a validated global SIDX parsed
             // from bytes already in the cache, never an average bitrate guess.
@@ -108,5 +126,34 @@ public struct PlaybackCacheTimeline: Sendable {
             if previous[a].upperBound < ranges[b].upperBound { a += 1 } else { b += 1 }
         }
         return result
+    }
+}
+
+/// Reader-thread packet boundaries for a file demuxer without a usable index.
+/// Each span requires two successive random-access packets (or audio samples).
+struct PlaybackPacketCacheIndex {
+    private var previous: PlaybackCacheTimeline.Point?
+    private var generation: UInt64?
+    private(set) var segments: [PlaybackCacheTimeline.Segment] = []
+
+    mutating func beginDiscontinuity() { previous = nil }
+
+    @discardableResult mutating func record(position: Int64, time: Double, generation: UInt64) -> Bool {
+        guard position >= 0, time.isFinite else { return false }
+        if self.generation != generation {
+            previous = nil
+            self.generation = generation
+        }
+        let point = PlaybackCacheTimeline.Point(position: position, time: time)
+        if let previous, position > previous.position, time >= previous.time {
+            // Audio demuxers may return thousands of packets per second.
+            guard time - previous.time >= 0.25 else { return false }
+            if segments.count >= 20_000 { segments.removeFirst(1_000) }
+            segments.append(.init(bytes: previous.position..<position, time: previous.time...time))
+            self.previous = point
+            return true
+        }
+        previous = point
+        return false
     }
 }

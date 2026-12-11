@@ -17,10 +17,11 @@ let package = Package(
         .binaryTarget(name: "DiscNative", path: "Vendor/DiscNative/DiscNative.xcframework"),
         .target(name: "TVDisc", dependencies: ["DiscNative"], publicHeadersPath: "include", linkerSettings: [.linkedLibrary("iconv"), .linkedFramework("CoreFoundation")]),
         .binaryTarget(name: "FFmpeg", path: "Vendor/FFmpeg/FFmpeg.xcframework"),
+        .binaryTarget(name: "LibASS", path: "Vendor/LibASS/LibASS.xcframework"),
         // One FFmpeg build serves KSPlayer and the legacy media utilities; never link another ABI.
         .target(name: "FFmpegKit", dependencies: ["FFmpeg"], path: "Vendor/FFmpegKit", exclude: ["UPSTREAM.md"], publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2"), .linkedLibrary("xml2"), .linkedLibrary("iconv"), .linkedFramework("Security"), .linkedFramework("AudioToolbox"), .linkedFramework("VideoToolbox"), .linkedFramework("CoreMedia"), .linkedFramework("CoreVideo"), .linkedFramework("CoreFoundation")]),
         // Suppress vendored diagnostics only. TVCore, TVMedia and App keep warnings.
         .target(name: "DisplayCriteria", path: "Vendor/KSPlayer/Sources/DisplayCriteria", cSettings: [.unsafeFlags(["-w"], .when(configuration: .release))]),
-        .target(name: "KSPlayer", dependencies: ["FFmpegKit", "DisplayCriteria"], path: "Vendor/KSPlayer/Sources/KSPlayer", resources: [.process("Metal/Shaders.metal")], swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags(["-suppress-warnings"], .when(configuration: .release))]),
-        .target(name: "TVMedia", dependencies: ["FFmpeg"], publicHeadersPath: "include", cSettings: [.define("NDEBUG")], linkerSettings: [.linkedLibrary("z"), .linkedFramework("AudioToolbox"), .linkedFramework("VideoToolbox"), .linkedFramework("CoreMedia"), .linkedFramework("CoreVideo"), .linkedFramework("CoreFoundation")]) ]
+        .target(name: "KSPlayer", dependencies: ["FFmpegKit", "DisplayCriteria"], path: "Vendor/KSPlayer/Sources/KSPlayer", resources: [.process("Metal/Shaders.metal"), .process("Resources/FSRCNNx2.mlmodel")], swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags(["-suppress-warnings"], .when(configuration: .release))]),
+        .target(name: "TVMedia", dependencies: ["FFmpeg", "LibASS"], publicHeadersPath: "include", cSettings: [.define("NDEBUG")], linkerSettings: [.linkedLibrary("z"), .linkedLibrary("iconv"), .linkedLibrary("c++"), .linkedFramework("CoreText"), .linkedFramework("CoreGraphics"), .linkedFramework("AudioToolbox"), .linkedFramework("VideoToolbox"), .linkedFramework("CoreMedia"), .linkedFramework("CoreVideo"), .linkedFramework("CoreFoundation")]) ]
 )

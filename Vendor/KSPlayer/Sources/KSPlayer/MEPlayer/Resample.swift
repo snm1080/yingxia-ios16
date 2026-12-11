@@ -90,6 +90,7 @@ class VideoSwresample: FrameChange {
             // The native decoder already labels its output color space. Add
             // actual per-frame HDR mastering/light metadata to display buffers.
             VideoColorMetadata.applyHDR(frame: UnsafePointer(avframe), pixelBuffer: pixelBuffer)
+            VideoColorMetadata.fillDisplayEdges(pixelBuffer)
             frame.corePixelBuffer = pixelBuffer
         } else {
             frame.corePixelBuffer = transfer(frame: avframe.pointee)
@@ -98,8 +99,8 @@ class VideoSwresample: FrameChange {
     }
 
     private func setup(format: AVPixelFormat, width: Int32, height: Int32, linesize: Int32, fullRange: Bool) {
-        let useNV12 = preferBiPlanar420 && format == AV_PIX_FMT_YUV420P
-        let fullRange420 = useNV12 && fullRange
+        let useNV12 = preferBiPlanar420 && (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P)
+        let fullRange420 = useNV12 && (fullRange || format == AV_PIX_FMT_YUVJ420P)
         if pool != nil, self.format == format, self.width == width, self.height == height, self.fullRange420 == fullRange420 {
             return
         }
@@ -126,6 +127,19 @@ class VideoSwresample: FrameChange {
             // AV_PIX_FMT_VIDEOTOOLBOX格式是无法进行swscale的
             imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, Int32(SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
             guard imgConvertCtx != nil else { pool = nil; return }
+            if useNV12 {
+                // This conversion changes plane layout only. YUVJ implies full
+                // range to swscale, while NV12's name alone implies limited;
+                // explicitly keep both ranges equal instead of compressing
+                // samples to 16...235 and then labelling them as full range.
+                let range: Int32 = fullRange420 ? 1 : 0
+                let coefficients = sws_getCoefficients(SWS_CS_DEFAULT)
+                guard sws_setColorspaceDetails(imgConvertCtx, coefficients, range,
+                                              coefficients, range, 0, 1 << 16, 1 << 16) >= 0 else {
+                    pool = nil
+                    return
+                }
+            }
         }
         pool = CVPixelBufferPool.create(width: dstWidth, height: dstHeight, bytesPerRowAlignment: useNV12 ? 64 : linesize, pixelFormatType: pixelFormatType)
     }
@@ -211,6 +225,7 @@ class VideoSwresample: FrameChange {
                     }
                 }
             }
+            VideoColorMetadata.fillDisplayEdges(pbuf)
             return pbuf
         }
     }

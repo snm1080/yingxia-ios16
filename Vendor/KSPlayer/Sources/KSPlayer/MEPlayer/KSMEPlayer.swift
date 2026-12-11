@@ -90,6 +90,16 @@ public class KSMEPlayer: NSObject {
     public var audioRouteDiagnostic: ((String) -> Void)?
     /// The app may supply a composited subtitle layer while retaining this playback delegate.
     public weak var applicationPictureInPictureController: AVPictureInPictureController?
+    /// While an application resolves the next input, its transport intent may
+    /// differ from this native player's temporarily stopped output state.
+    public var pictureInPicturePausedOverride: Bool? {
+        didSet {
+            guard pictureInPicturePausedOverride != oldValue else { return }
+            if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
+                applicationPictureInPictureController?.invalidatePlaybackState()
+            }
+        }
+    }
     public private(set) var isReadyToPlay = false
     public var allowsExternalPlayback: Bool = false
     public var usesExternalPlaybackWhileExternalScreenIsActive: Bool = false
@@ -215,49 +225,32 @@ private extension KSMEPlayer {
             audioRouteDiagnostic?("event=player-route-change reason=missing state=\(playbackState) load=\(loadState) outputs=\(outputs) decision=ignored")
             return
         }
-//        let routeChangeReason = AVAudioSession.RouteChangeReason(rawValue: reason)
-//        guard [AVAudioSession.RouteChangeReason.newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange].contains(routeChangeReason) else {
-//            return
-//        }
-        for track in tracks(mediaType: .audio) {
-            (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
-        }
-        audioOutput.flush()
-        // A route change (e.g. wired headphones plugged in mid-playback) stops
-        // the AVAudioEngine behind the default AudioEnginePlayer: iOS reconfigures
-        // the hardware and the engine stops rendering, while the video path keeps
-        // going — picture with no sound. updateAudioFormat() above only re-prepares
-        // the format (prepare() restarts the engine only when it was still running)
-        // and flush() only clears queued renders, so nothing brings the engine back.
-        // Restart the output the same way play()/enterForeground() already do:
-        // AudioEnginePlayer.play() starts the engine only when it is not running,
-        // so this is a no-op for route changes that did not stop it.
-        //
-        // Build 67: the restart used to require .playing exactly, but a route
-        // change can land in a transient state that still means "keep playing":
-        // buffering keeps .playing (the buffer state lives in loadState), and a
-        // seek parks the outputs under .seeking until it resolves back to play
-        // or pause. Restart for both. This still never resumes a paused player:
-        // .paused (the user's pause, the system's pause on unplug, a failed
-        // source), .idle, .finished and .stopped all skip, exactly as build 6
-        // required — and the restart only starts the output device, it never
-        // touches playbackState, so a seek that resolves to pause re-parks the
-        // outputs through playOrPause as before (a stopped audio clock renders
-        // silence, never sound).
-        let restart = playbackState == .playing || playbackState == .seeking
-        if restart {
-            KSOptions.activateAudioSession()
-            audioOutput.play()
-        }
-        audioRouteDiagnostic?("event=player-route-change reason=\(Self.routeChangeReasonName(reason))(\(reason)) state=\(playbackState) load=\(loadState) outputs=\(outputs) decision=\(restart ? "restart" : "skip") engineRunning=\(Self.audioEngineRunning(audioOutput))")
-        if restart {
-            // prepare() defers the engine start to the main queue when the
-            // route change also changed the channel count, so the reading
-            // above can precede the actual start; sample once more after it
-            // lands, so the record answers whether audio is rendering now.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self else { return }
-                self.audioRouteDiagnostic?("event=player-route-change-settled state=\(self.playbackState) engineRunning=\(Self.audioEngineRunning(self.audioOutput))")
+        // AVAudioSession delivers this notification on a secondary thread.
+        // Format changes and flush/resume must share the transport owner so a
+        // route's earlier running snapshot cannot undo a later pause or close.
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            for track in self.tracks(mediaType: .audio) {
+                (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
+            }
+            self.audioOutput.flush()
+            // Local headphone fix (build 6, widened build 67): a route change
+            // can stop the AVAudioEngine behind AudioEnginePlayer while video
+            // keeps going (picture, no sound). updateAudioFormat/flush do not
+            // restart it. Restart the output when playback intent is playing
+            // or seeking; never resume a paused player. play() only starts
+            // the engine when it is not running, so this is a no-op otherwise.
+            let restart = self.playbackState == .playing || self.playbackState == .seeking
+            if restart {
+                KSOptions.activateAudioSession()
+                self.audioOutput.play()
+            }
+            self.audioRouteDiagnostic?("event=player-route-change reason=\(Self.routeChangeReasonName(reason))(\(reason)) state=\(self.playbackState) load=\(self.loadState) outputs=\(outputs) decision=\(restart ? "restart" : "skip") engineRunning=\(Self.audioEngineRunning(self.audioOutput))")
+            if restart {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self else { return }
+                    self.audioRouteDiagnostic?("event=player-route-change-settled state=\(self.playbackState) engineRunning=\(Self.audioEngineRunning(self.audioOutput))")
+                }
             }
         }
     }
@@ -344,6 +337,12 @@ extension KSMEPlayer: MEPlayerDelegate {
     }
 
     func sourceDidChange(loadingState: LoadingState) {
+        // This backend clocks consumed samples; a synchronizer can report
+        // a synthetic start or periodic timestamp before consuming any audio.
+        if audioOutput is AudioEnginePlayer, playbackState == .playing, loadState == .loading,
+           outputsPaused, !loadingState.isPlayable {
+            playerItem.discardSupersededVideoForAudio()
+        }
         // A paused output has no display-link ticks. Retry until the seek's
         // decoded video queue supplies one replacement picture, without audio.
         // The aggregate frame count is the minimum across audio/video queues;
@@ -355,10 +354,8 @@ extension KSMEPlayer: MEPlayerDelegate {
                 if self.videoOutput?.readNextFrame() == true { self.pendingSeekPicture = nil }
             }
         }
-        if loadingState.isEndOfFile {
-            playableTime = duration
-        } else {
-            playableTime = currentPlaybackTime + loadingState.loadedTime
+        if playbackState != .seeking {
+            playableTime = loadingState.isEndOfFile ? duration : currentPlaybackTime + loadingState.loadedTime
         }
         if loadState == .playable {
             if !loadingState.isEndOfFile, loadingState.frameCount == 0, loadingState.packetCount == 0, options.preferredForwardBufferDuration != 0 {
@@ -500,6 +497,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public var seekable: Bool { sourceDelegate != nil && playerItem.seekable }
 
+    public var companionBytesRead: Int64 { sourceDelegate == nil ? 0 : playerItem.companionBytesRead }
+
     public var dynamicInfo: DynamicInfo? {
         guard sourceDelegate != nil else { return nil }
         return playerItem.dynamicInfo
@@ -523,8 +522,12 @@ extension KSMEPlayer: MediaPlayerProtocol {
         } else {
             seekTime = time
         }
+        playableTime = seekTime
         playerItem.seek(time: seekTime) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.seekPictureRevision == pictureRevision else {
+                completion(false)
+                return
+            }
             if result {
                 self.audioOutput.flush()
                 runOnMainThread { [weak self] in
@@ -706,20 +709,30 @@ extension KSMEPlayer: AVPictureInPictureSampleBufferPlaybackDelegate {
         else { playing ? play() : pause() }
     }
 
-    public func pictureInPictureControllerTimeRangeForPlayback(_: AVPictureInPictureController) -> CMTimeRange {
-        // Handle live streams.
-        if duration == 0 {
-            return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    public func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
+        let linear = options.isLiveStreaming || !duration.isFinite || duration <= 0
+        controller.requiresLinearPlayback = linear
+        if linear {
+            // An infinite range selects AVKit's live Stop control. Our live
+            // transport supports pause/resume, so describe a finite moving
+            // presentation window and prohibit seeking into that window.
+            let layerTime = controller.contentSource?.sampleBufferDisplayLayer?.controlTimebase.map {
+                CMTimebaseGetTime($0).seconds
+            }
+            let current = layerTime.flatMap { $0.isFinite ? $0 : nil } ?? currentPlaybackTime
+            let anchor = current.isFinite ? current : 0
+            return CMTimeRange(start: anchor - 86_400, end: anchor + 86_400)
         }
         return CMTimeRange(start: 0, end: duration)
     }
 
     public func pictureInPictureControllerIsPlaybackPaused(_: AVPictureInPictureController) -> Bool {
-        !isPlaying
+        pictureInPicturePausedOverride ?? !isPlaying
     }
 
     public func pictureInPictureController(_: AVPictureInPictureController, didTransitionToRenderSize _: CMVideoDimensions) {}
     public func pictureInPictureController(_: AVPictureInPictureController, skipByInterval skipInterval: CMTime) async {
+        guard !options.isLiveStreaming, duration.isFinite, duration > 0 else { return }
         let target = currentPlaybackTime + skipInterval.seconds
         if let seekCommand { seekCommand(target) }
         else { seek(time: target) { _ in } }

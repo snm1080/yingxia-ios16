@@ -7,6 +7,86 @@
 
 import Foundation
 
+/// Each native VOD packet queue owns its presentation order until a seek,
+/// loop swap or close retires the queue. Output retries keep the original token.
+final class NativeVideoPresentationTimeline {
+    private let lock = NSLock()
+    private var active = true
+    private var lastPTS: Int64?
+    private var lastInputDTS: Int64?
+    private var inputRun: UInt64 = 0
+    private var presentedRun: UInt64 = 0
+    private var firstPresentationTime: TimeInterval?
+    private var lastPresentationTime: TimeInterval = 0
+
+    func inputRun(for dts: Int64?) -> UInt64 {
+        lock.withLock {
+            // Demux is in decode order. A timestamp discontinuity can already
+            // be queued far ahead: keep earlier pictures playable until a
+            // picture from the new run has actually been submitted.
+            if let previous = lastInputDTS, let dts {
+                if dts < previous { inputRun &+= 1 }
+            } else if (lastInputDTS == nil) != (dts == nil) {
+                inputRun &+= 1
+            }
+            lastInputDTS = dts
+            return inputRun
+        }
+    }
+
+    func allows(_ pts: Int64?, run: UInt64 = 0) -> Bool {
+        lock.withLock {
+            guard active else { return false }
+            guard let pts else { return true }
+            if run != presentedRun { return run > presentedRun }
+            guard let lastPTS else { return true }
+            return pts >= lastPTS
+        }
+    }
+
+    /// Native HEVC callbacks may place a reference picture ahead of the B pictures
+    /// that precede it on screen. Keep the codec's declared reorder window in the
+    /// existing sorted ring while those callbacks arrive.
+    func availablePictures(_ count: Int, depth: Int, pts: Int64, duration: Int64, run: UInt64, fps: Float) -> Int {
+        lock.withLock {
+            guard active, run == presentedRun, let lastPTS else { return count }
+            guard pts > lastPTS else { return 1 }
+            if count > depth { return count - depth }
+            let (distance, overflow) = pts.subtractingReportingOverflow(lastPTS)
+            if !overflow, distance <= duration { return 1 }
+            // A missing picture or an interrupted input must not hold the only
+            // available image indefinitely. Equal/unknown PTS and forced draws
+            // retain their existing behavior.
+            let wait = min(0.2, 2 * Double(depth + 1) / Double(fps))
+            return ProcessInfo.processInfo.systemUptime - lastPresentationTime < wait ? 0 : count
+        }
+    }
+
+    func didPresent(_ pts: Int64?, run: UInt64 = 0) -> Bool {
+        lock.withLock {
+            guard active else { return false }
+            if run < presentedRun { return pts == nil }
+            if run == presentedRun, let pts, let lastPTS, pts < lastPTS { return false }
+            if pts != nil {
+                lastPresentationTime = ProcessInfo.processInfo.systemUptime
+                if run != presentedRun || lastPTS == nil { firstPresentationTime = lastPresentationTime }
+            }
+            presentedRun = run
+            lastPTS = pts
+            return true
+        }
+    }
+
+    func hasPresented(in run: UInt64, by time: TimeInterval) -> Bool {
+        lock.withLock {
+            guard active, lastPTS != nil, presentedRun == run, let firstPresentationTime else { return false }
+            return firstPresentationTime <= time
+        }
+    }
+
+    func retire() { lock.withLock { active = false } }
+}
+
 /// 这个是单生产者，多消费者的阻塞队列和单生产者，多消费者的阻塞环形队列。并且环形队列还要有排序的能力。
 /// 因为seek需要清空队列，所以导致他是多消费者。后续可以看下能不能改成单消费者的。
 public class CircularBuffer<Item: ObjectQueueItem> {
@@ -34,6 +114,16 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         return max(0, queuedDuration)
     }
     private var _generation: UInt64 = 0
+    private var nativeVideoTimeline: NativeVideoPresentationTimeline?
+    var videoPresentationTimeline: NativeVideoPresentationTimeline? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !destroyed else { return nil }
+        if let nativeVideoTimeline { return nativeVideoTimeline }
+        let timeline = NativeVideoPresentationTimeline()
+        nativeVideoTimeline = timeline
+        return timeline
+    }
     var generation: UInt64 {
         condition.lock()
         defer { condition.unlock() }
@@ -51,9 +141,9 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     private var _count: Int { Int(tailIndex &- headIndex) }
     @inline(__always)
     public var count: Int {
-//        condition.lock()
-//        defer { condition.unlock() }
-        Int(tailIndex &- headIndex)
+        condition.lock()
+        defer { condition.unlock() }
+        return _count
     }
 
     public internal(set) var fps: Float = 24
@@ -206,6 +296,16 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         return (matched, skipped)
     }
 
+    /// Non-consuming, bounded lookahead with the seek generation captured under
+    /// the same lock. Video enhancement must never pop a future decoder frame.
+    func prefixSnapshot(limit: Int) -> (generation: UInt64, items: [Item]) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !destroyed, limit > 0 else { return (_generation, []) }
+        let end = headIndex + UInt(min(limit, _count))
+        return (_generation, (headIndex..<end).compactMap { _buffer[Int($0 & mask)] })
+    }
+
     /// A decoder-control callback can arrive before the worker begins waiting.
     /// Preserve that wake until pop observes it, even with no media packet.
     func wake() {
@@ -299,6 +399,12 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         defer { condition.unlock() }
         if advanceGeneration { _generation &+= 1 }
         update?()
+        clearLocked()
+    }
+
+    private func clearLocked() {
+        nativeVideoTimeline?.retire()
+        nativeVideoTimeline = nil
         headIndex = 0
         tailIndex = 0
         queuedBytes = 0
@@ -309,8 +415,10 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     }
 
     public func shutdown() {
+        condition.lock()
+        defer { condition.unlock() }
         destroyed = true
-        flush()
+        clearLocked()
     }
 
     private func measuredDuration(_ item: Item) -> TimeInterval {

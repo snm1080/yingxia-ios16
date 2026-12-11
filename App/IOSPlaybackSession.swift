@@ -407,12 +407,13 @@ import TVCore
             let primary = PlayerSubtitlePresentation(lines: self.subtitles.lines,
                 styledParts: external ? self.subtitles.styledParts : self.engine.subtitleStyledParts,
                 sourceTime: external ? self.subtitles.styledSourceTime : self.engine.subtitleSourceTime,
-                bitmaps: self.engine.subtitleBitmaps)
+                bitmaps: self.engine.subtitleBitmaps, rendersASS: self.engine.subtitleASSRendered)
             let usesAI = !self.aiSubtitles.lines.isEmpty
             let secondary = PlayerSubtitlePresentation(lines: usesAI ? self.aiSubtitles.lines : self.engine.secondarySubtitleLines,
                 styledParts: usesAI ? [] : self.engine.secondarySubtitleStyledParts,
                 sourceTime: self.engine.secondarySubtitleSourceTime,
-                bitmaps: usesAI ? [] : self.engine.secondarySubtitleBitmaps)
+                bitmaps: usesAI ? [] : self.engine.secondarySubtitleBitmaps,
+                rendersASS: !usesAI && self.engine.secondarySubtitleASSRendered)
             return (primary, secondary)
         }
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in

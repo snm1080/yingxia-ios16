@@ -69,15 +69,18 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         guard let companion else { return primary.assetTracks }
         return primary.assetTracks.filter { $0.mediaType != .audio } + companion.assetTracks.filter { $0.mediaType == .audio }
     }
+
     #if DEBUG
     var renderDiagnostic: String { primary.renderDiagnostic + (companion.map { " companion=[\($0.renderDiagnostic)]" } ?? "") }
     var subtitleDiagnostic: String { primary.subtitleDiagnostic }
     #endif
 
+    var companionBytesRead: Int64 { companion?.dynamicInfo.bytesRead ?? 0 }
+
     private lazy var combinedInfo = DynamicInfo { [weak self] in
         self?.primary.dynamicInfo.metadata ?? [:]
     } bytesRead: { [weak self] in
-        (self?.primary.dynamicInfo.bytesRead ?? 0) + (self?.companion?.dynamicInfo.bytesRead ?? 0)
+        (self?.primary.dynamicInfo.bytesRead ?? 0) + (self?.companionBytesRead ?? 0)
     } audioBitrate: { [weak self] in
         self?.companion?.dynamicInfo.audioBitrate ?? self?.primary.dynamicInfo.audioBitrate ?? 0
     } videoBitrate: { [weak self] in
@@ -167,10 +170,19 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         primary.updateAudioClockPlayback(isPlaying: isPlaying, rate: rate)
         companion?.updateAudioClockPlayback(isPlaying: isPlaying, rate: rate)
     }
+    func discardSupersededVideoForAudio() {
+        guard companion == nil, !lock.withLock({ closed || failed }) else { return }
+        primary.discardSupersededVideoForAudio()
+    }
     func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {
         guard !lock.withLock({ closed || failed }) else { return nil }
         return primary.getVideoOutputRender(force: force)
     }
+    func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot? {
+        guard !lock.withLock({ closed || failed }) else { return nil }
+        return primary.videoEnhancementSnapshot()
+    }
+    func didDiscardLateVideoFrame() { primary.didDiscardLateVideoFrame() }
     func setVideo(time: CMTime, position: Int64) { primary.setVideo(time: time, position: position) }
     func getAudioOutputRender() -> AudioFrame? {
         guard !lock.withLock({ closed || failed }) else { return nil }

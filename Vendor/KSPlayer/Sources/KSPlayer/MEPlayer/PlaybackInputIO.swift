@@ -7,11 +7,21 @@ import FFmpegKit
 /// The reader owns this object until avformat_close_input finishes, including
 /// nested demuxer opens and failures; FFmpeg owns and closes each AVIOContext.
 final class PlaybackInputIO: @unchecked Sendable {
+    struct CustomInput {
+        let allocate: () -> UnsafeMutablePointer<AVIOContext>?
+        let interrupt: () -> Void
+        let close: (UnsafeMutablePointer<AVIOContext>?) -> Void
+        var interruptPendingRead: () -> Void = {}
+    }
+
     private let original: String
     private let transport: String
     private let retriesTransientBilibiliResponse: Bool
     private let counterLock = NSLock()
     private var inputs: [UInt: UnsafeMutablePointer<AVIOContext>] = [:]
+    private let makeInput: (() -> CustomInput?)?
+    private var customInputs: [UInt: CustomInput] = [:]
+    private var interrupted = false
     private var closedBytes: Int64 = 0
     private var publishedBytes: Int64 = 0
 
@@ -55,13 +65,51 @@ final class PlaybackInputIO: @unchecked Sendable {
         counterLock.unlock()
     }
 
-    init(originalURL: URL, transportURL: URL) {
+    init(originalURL: URL, transportURL: URL, makeInput: (() -> CustomInput?)? = nil) {
+        self.makeInput = makeInput
         original = originalURL.isFileURL ? originalURL.path : originalURL.absoluteString
         transport = transportURL.isFileURL ? transportURL.path : transportURL.absoluteString
         retriesTransientBilibiliResponse = originalURL.scheme?.lowercased() == "http"
             && ["127.0.0.1", "localhost", "::1", "[::1]"].contains(originalURL.host?.lowercased() ?? "")
             && originalURL.path.range(of: "^/spider/bili_all/3/proxy/media/[a-f0-9]{32}/(?:video|audio)$",
                                       options: .regularExpression) != nil
+    }
+
+    var hasCustomInput: Bool { counterLock.withLock { !customInputs.isEmpty } }
+
+    func interruptPendingRead() {
+        let cursors = counterLock.withLock { Array(customInputs.values) }
+        cursors.forEach { $0.interruptPendingRead() }
+    }
+
+    func interrupt() {
+        let cursors = counterLock.withLock {
+            interrupted = true
+            return Array(customInputs.values)
+        }
+        cursors.forEach { $0.interrupt() }
+    }
+
+    private func open(_ input: CustomInput, into output: UnsafeMutablePointer<UnsafeMutablePointer<AVIOContext>?>?) -> Int32 {
+        guard let output, let context = input.allocate() else { input.close(nil); return -ENOMEM }
+        let cancelled = counterLock.withLock {
+            customInputs[UInt(bitPattern: context)] = input
+            return interrupted
+        }
+        if cancelled { input.interrupt() }
+        opened(context)
+        output.pointee = context
+        return 0
+    }
+
+    private func close(_ input: UnsafeMutablePointer<AVIOContext>) -> Int32 {
+        closing(input)
+        var context = Optional(input)
+        if let cursor = counterLock.withLock({ customInputs.removeValue(forKey: UInt(bitPattern: input)) }) {
+            cursor.close(input)
+            return 0
+        }
+        return avio_closep(&context)
     }
 
     func install(on format: UnsafeMutablePointer<AVFormatContext>) {
@@ -71,6 +119,9 @@ final class PlaybackInputIO: @unchecked Sendable {
             let mapping = Unmanaged<PlaybackInputIO>.fromOpaque(opaque).takeUnretainedValue()
             let source = String(cString: address)
             let mapped = (flags & AVIO_FLAG_WRITE) == 0 && source == mapping.original
+            if mapped, let cursor = mapping.makeInput?() {
+                return mapping.open(cursor, into: output)
+            }
             var localOptions: OpaquePointer?
             // A callback normally receives options, but some nested demuxers omit
             // them. Keep whitelist/blacklist handling equivalent to FFmpeg's default.
@@ -113,7 +164,7 @@ final class PlaybackInputIO: @unchecked Sendable {
             if let opaque = context?.pointee.opaque {
                 // Capture the count before closing. The UI never retains a freed
                 // segment pointer, and the counter lock never covers network IO.
-                Unmanaged<PlaybackInputIO>.fromOpaque(opaque).takeUnretainedValue().closing(input)
+                return Unmanaged<PlaybackInputIO>.fromOpaque(opaque).takeUnretainedValue().close(input)
             }
             var closing = Optional(input)
             return avio_closep(&closing)

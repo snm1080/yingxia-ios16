@@ -97,3 +97,33 @@ completes a frame within one GOP) completes the current packet with
 terminal path (track `.failed` → the DV error surface for
 `requiresNativeDolbyVision` tracks). This deviation must be re-applied after
 every future Vendor sync.
+
+---
+
+## Kernel wholesale sync to lmentor build13 (2026-12-11, our build 86)
+
+The whole `Vendor/KSPlayer` directory was replaced with upstream lmentor
+`iOS16.2-NoJava` build13 (`1ec3f36`), including FSRCNN super-resolution /
+frame interpolation (`NativeVideoEnhancement*`, `NativeVideoMotion`,
+`Models/`, `Resources/FSRCNNx2.mlmodel`) and ASS subtitle data
+(`Subtitle/ASSSubtitleData.swift`), plus the libass renderer stack
+(`Vendor/LibASS`, `Scripts/build-ios-libass.sh`, TVMedia `TVSubtitles`,
+`App/LibASSSubtitleRenderer.swift`). Sam approved retaining 超分/补帧 and
+ASS rendering; both default OFF / respect the existing ASS style-override
+toggle. This absorbs the stopped two-piece build86 commit `150a347`
+(CircularBuffer wakeups superseded by upstream's file; SpeedBoost videoLag
+throttle in TVCore/App remains).
+
+Local deviations re-applied on top of the upstream kernel:
+1. Headphone fix in `KSMEPlayer.audioRouteChange` (restart block +
+   `audioRouteDiagnostic` hook), merged into upstream's main-thread
+   serialized version.
+2. VT fallback in `MEPlayerItemTrack.swift`: no `hardwareDecode: false`.
+3. Diagnostic outlets `renderDiagnostic`/`subtitleDiagnostic`
+   (KSMEPlayer, MEPlaybackSource, MEPlayerItem), DEBUG only.
+
+P5 swallowed-packet guard (third deviation above): **intentionally NOT
+re-applied** — Sam dropped it 2026-12-11 ("P5护栏可以不要"). Upstream
+`VideoToolboxDecode.swift` is taken as-is; a wedged DV P5 stream now ends
+via SubmissionSlots + packet budget as a generic retryable buffering error
+instead of the fast DV-specific failure.

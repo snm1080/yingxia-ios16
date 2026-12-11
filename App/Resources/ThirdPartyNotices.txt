@@ -805,3 +805,16 @@ Apache License 2.0. Runtime dependency of sardine-android.
 Exact source revisions, source URLs, build inputs and platform modifications
 are recorded in Scripts/build-apple-*.sh and Runtime/AppleRuntime/patches.
 These notices do not replace the accompanying upstream licence texts.
+
+libass subtitle rendering (iOS local edition)
+libass 0.17.5, FreeType 2.15.0, HarfBuzz 15.1.0 and FriBidi 1.0.18.
+Complete license texts are included in LibASS-Licenses.txt. Exact source revisions
+and source archive checksums are recorded in Vendor/LibASS/dependencies.json.
+The iOS build disables FreeType HVF and uses CoreText plus embedded fonts.
+
+FSRCNN x2 super-resolution model
+Copyright Saafke / FSRCNN_Tensorflow contributors. Licensed under Apache License 2.0.
+Complete license: FSRCNN-LICENSE.txt. The pretrained FSRCNN_x2.pb model was
+converted to Core ML, preserving learned parameters, from revision
+6a4812c4ef1c4f5947d79beafa32a05a6eb4a94d of
+https://github.com/Saafke/FSRCNN_Tensorflow .

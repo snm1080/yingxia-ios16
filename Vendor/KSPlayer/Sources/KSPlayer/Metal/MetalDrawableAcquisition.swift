@@ -3,6 +3,8 @@ import Foundation
 /// nextDrawable can wait for presentation even after a GPU command completes.
 /// Keep that wait off the UI thread, with one worker and one ready resource.
 /// The lock protects only ownership/version transfers, never the provider wait.
+/// Apply the request's layer configuration inside acquire, on this same worker;
+/// invalidation does not cancel a running provider or make concurrent setters safe.
 final class MetalDrawableAcquisition<Value>: @unchecked Sendable {
     private let queue = DispatchQueue(label: "KSPlayer.drawable", qos: .userInteractive)
     private let lock = NSLock()

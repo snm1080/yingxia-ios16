@@ -1,0 +1,44 @@
+{
+  "target": "arm64-apple-ios16.2",
+  "sdk": "iPhoneOS18.1",
+  "hvf": false,
+  "components": [
+    {
+      "name": "libass",
+      "version": "0.17.5",
+      "url": "https://github.com/libass/libass",
+      "commit": "4a05d8127f525943ebf45fdc6497c9e665947f0d",
+      "license": "ISC",
+      "git_archive_tar_sha256": "e7e67f9e1ed428c060ada3ddb509e8cceed49f03af46415299008c26ea4f185d",
+      "license_sha256": "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c"
+    },
+    {
+      "name": "freetype",
+      "version": "2.15.0",
+      "url": "https://github.com/freetype/freetype",
+      "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d",
+      "license": "FTL",
+      "git_archive_tar_sha256": "0e0e5635e47cb38b446265262b53a5a5f457958ae55da206ad621020f6d34290",
+      "license_sha256": "5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f"
+    },
+    {
+      "name": "harfbuzz",
+      "version": "15.1.0",
+      "url": "https://github.com/harfbuzz/harfbuzz",
+      "commit": "3df40d9b98d6b32f0e4288d4ecfbb158ddb3a372",
+      "license": "MIT",
+      "git_archive_tar_sha256": "fd57c6261122824f3a7a1e4afc81ece9b9852c91f2c95af6c2d1cbffd192df53",
+      "license_sha256": "ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64"
+    },
+    {
+      "name": "fribidi",
+      "version": "1.0.18",
+      "url": "https://github.com/fribidi/fribidi",
+      "commit": "15393e4937aa95bcf865d92143735746aeb654fa",
+      "license": "LGPL-2.1-or-later",
+      "git_archive_tar_sha256": "ada8ebd50ac00ec98861e5b0491f3f5ef90428bae6b590b12b71a6fb5199f26a",
+      "license_sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+    }
+  ],
+  "archive_sha256": "91d4c3abf5c50e1ed135e75106983f509c279bbffde3c5bc581fe5199c6adf3a"
+}

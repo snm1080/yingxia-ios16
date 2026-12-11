@@ -6,7 +6,7 @@ import Foundation
 public struct SubtitleDocument: Sendable, Identifiable, Equatable {
     public enum Format: String, Sendable, CaseIterable {
         case srt, vtt, ass, ssa
-        /// ASS and SSA lose their styling, positions and effects here: they show as plain lines (#576 M1).
+        /// ASS and SSA retain their original script for the native libass renderer.
         public var isStyled: Bool { self == .ass || self == .ssa }
     }
 
@@ -43,7 +43,11 @@ public struct SubtitleDocument: Sendable, Identifiable, Equatable {
             let plain = Self.plain(cue.text)
             return plain.isEmpty ? nil : Cue(start: cue.start, end: max(cue.end, cue.start), text: plain)
         }
-        guard !cues.isEmpty else { throw SubtitleLoadError.empty }
+        // A vector-only ASS sign has no plain text but still has visible events.
+        let hasStyledEvents = format.isStyled && text.split(whereSeparator: \.isNewline).contains {
+            $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("dialogue:")
+        }
+        guard !cues.isEmpty || hasStyledEvents else { throw SubtitleLoadError.empty }
         self.id = id; self.name = name; self.data = data; self.encoding = encoding; self.format = format
         self.language = language.isEmpty ? SubtitleMatch.language(name) : language
         self.cues = cues

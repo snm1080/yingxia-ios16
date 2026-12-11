@@ -377,6 +377,10 @@ open class AbstractAVIOContext {
         -1
     }
 
+    /// Cancel blocking work without releasing memory in use on the demux thread.
+    open func interrupt() {}
+    /// Stop the current read for a newer seek and keep the input usable.
+    open func interruptPendingRead() {}
     open func close() {}
     deinit {}
 }

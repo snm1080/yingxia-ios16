@@ -6,6 +6,9 @@ import CoreVideo
 import VideoToolbox
 import Metal
 import TVCore
+#if os(iOS)
+import KSPlayer
+#endif
 
 /// Sharper and smoother video with Apple's own machine-learning frame processors (VideoToolbox, OS 26):
 /// super resolution upscales a picture smaller than the screen, and frame interpolation lifts 24–30 fps
@@ -18,8 +21,34 @@ enum VideoEnhancement {
     static let upscaleKey = "videoUpscale"
     static let smoothKey = "videoSmoothMotion"
 
-    static var upscaleNote: String { L10n.text("Upscales video smaller than your screen with on-device machine learning.") }
-    static var smoothNote: String { L10n.text("Adds in-between frames so 24–30 fps video plays at 60 fps. Uses more battery, and films can look like TV soap operas.") }
+    static var upscaleTitle: String {
+        #if os(iOS)
+        "超分辨率（2 倍）"
+        #else
+        L10n.text("Sharper Picture")
+        #endif
+    }
+    static var smoothTitle: String {
+        #if os(iOS)
+        "补帧（最高 60 fps）"
+        #else
+        L10n.text("Smooth Motion (60 fps)")
+        #endif
+    }
+    static var upscaleNote: String {
+        #if os(iOS)
+        "放大并增强低清画面细节。适用于 640×360 以内、需要放大的 SDR 视频；高清、HDR 视频使用原画。"
+        #else
+        L10n.text("Upscales video smaller than your screen with on-device machine learning.")
+        #endif
+    }
+    static var smoothNote: String {
+        #if os(iOS)
+        "让低帧率视频更流畅，最高支持 1080p SDR 输入。两项增强都会增加耗电，处理过慢、设备发热、低电量或画中画时暂用原画。"
+        #else
+        L10n.text("Adds in-between frames so 24–30 fps video plays at 60 fps. Uses more battery, and films can look like TV soap operas.")
+        #endif
+    }
     /// Both notes, for a settings group that explains its switches underneath.
     static var note: String { [canUpscale ? upscaleNote : nil, canSmooth ? smoothNote : nil].compactMap { $0 }.joined(separator: " ") }
 
@@ -27,7 +56,9 @@ enum VideoEnhancement {
     /// without referencing types absent from their SDK. The Simulator has no processors.
     /// Whether this device can upscale: OS 26 on a real device.
     static let canUpscale: Bool = {
-        #if targetEnvironment(simulator) || !compiler(>=6.2)
+        #if os(iOS) && !targetEnvironment(simulator)
+        return KSNativeVideoEnhancementCapabilities.available
+        #elseif targetEnvironment(simulator) || !compiler(>=6.2)
         return false
         #else
         if #available(macOS 26, iOS 26, tvOS 26, *) { return VTLowLatencySuperResolutionScalerConfiguration.isSupported }
@@ -36,7 +67,9 @@ enum VideoEnhancement {
     }()
 
     static let canSmooth: Bool = {
-        #if targetEnvironment(simulator) || !compiler(>=6.2)
+        #if os(iOS) && !targetEnvironment(simulator)
+        return KSNativeVideoEnhancementCapabilities.available
+        #elseif targetEnvironment(simulator) || !compiler(>=6.2)
         return false
         #else
         if #available(macOS 26, iOS 26, tvOS 26, *) { return VTLowLatencyFrameInterpolationConfiguration.isSupported }

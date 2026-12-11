@@ -77,6 +77,9 @@ public final class MetalPlayView: UIView, VideoOutput {
     private var outputInvalidated = false
     private var outputUsesDisplayLayer: Bool?
     private var outputDisplay: DisplayEnum?
+    private let nativeEnhancement = KSNativeVideoEnhancement()
+    private var lastPresentedPTS = -Double.infinity
+    public var nativeEnhancementStatus: KSNativeVideoEnhancementStatus { nativeEnhancement.status }
 
     public private(set) var pixelBuffer: PixelBufferProtocol?
     /// 用displayLink会导致锁屏无法draw，
@@ -127,6 +130,7 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func pause() {
         outputPlaying = false
+        nativeEnhancement.invalidate()
         updatePictureInPictureTimer()
         cancelForcedPictureRetry()
         displayLink.isPaused = true
@@ -212,6 +216,8 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func discardPendingFrame() {
         cancelForcedPictureRetry()
+        nativeEnhancement.invalidate()
+        lastPresentedPTS = -.infinity
         pendingFrame = nil; pendingForcedPicture = false; forcedPictureAccepted = false
         metalView.invalidateDrawable()
     }
@@ -229,6 +235,9 @@ public final class MetalPlayView: UIView, VideoOutput {
 extension MetalPlayView {
     private func updatePictureInPictureTimer() {
         let enabled = pictureInPictureActive && outputPlaying && !outputInvalidated
+        // PiP's background-capable timer owns presentation while active. The
+        // inline display link would otherwise wake at 60/120 Hz only to return.
+        displayLink?.isPaused = !outputPlaying || pictureInPictureActive || outputInvalidated
         guard enabled else {
             pictureInPictureTimer?.setEventHandler {}
             pictureInPictureTimer?.cancel(); pictureInPictureTimer = nil
@@ -301,23 +310,51 @@ extension MetalPlayView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
     }
 
+    private func nextOriginalFrame(force: Bool) -> VideoVTBFrame? {
+        // The native decoder admits at most eight packets at once. Never spin
+        // against a producer that keeps refilling the decoded frame queue.
+        for _ in 0..<8 {
+            guard let frame = pendingFrame ?? renderSource?.getVideoOutputRender(force: force) else { return nil }
+            if frame.nativePresentationTimeline?.allows(frame.nativePresentationPTS, run: frame.nativePresentationRun) != false { return frame }
+            pendingFrame = nil
+            renderSource?.didDiscardLateVideoFrame()
+        }
+        return nil
+    }
+
     @discardableResult private func draw(force: Bool) -> Bool {
         autoreleasepool {
             guard !outputInvalidated else { return false }
             defer { scheduleForcedPictureRetry() }
-            let usesDisplayLayer = options.isUseDisplayLayer()
+            #if canImport(UIKit)
+            let scale = window?.screen.scale ?? 1
+            let localDisplay = window?.screen === UIScreen.main
+            #else
+            let scale: CGFloat = 1
+            let localDisplay = true
+            #endif
+            nativeEnhancement.configure(allowed: !force && outputPlaying && !pictureInPictureActive &&
+                localDisplay && window != nil && options.display == .plane,
+                playbackRate: playbackRate, target: CGSize(width: bounds.width * scale, height: bounds.height * scale))
+            let snapshot = force ? nil : renderSource?.videoEnhancementSnapshot()
+            nativeEnhancement.prepare(snapshot: snapshot, pending: pendingFrame)
+            // The Metal renderer accepts both decoder NV12 and processed BGRA
+            // without rebuilding a sample-buffer display layer every frame.
+            let usesDisplayLayer = options.isUseDisplayLayer() && !nativeEnhancement.usesNativeSurface
             if outputUsesDisplayLayer != usesDisplayLayer || outputDisplay != options.display {
                 metalView.invalidateDrawable()
                 outputUsesDisplayLayer = usesDisplayLayer; outputDisplay = options.display
             }
-            guard let frame = pendingFrame ?? renderSource?.getVideoOutputRender(force: force) else {
-                return false
-            }
+            let sourceFrame = nextOriginalFrame(force: force)
+            pendingFrame = sourceFrame
+            let intermediate = snapshot.flatMap { nativeEnhancement.intermediate(at: $0.mediaTime,
+                after: lastPresentedPTS, before: sourceFrame?.seconds) }
+            let isIntermediate = intermediate != nil && (sourceFrame == nil || sourceFrame!.seconds > (snapshot?.mediaTime ?? 0) + 0.002)
+            guard let frame = isIntermediate ? intermediate : sourceFrame.map({ nativeEnhancement.replacement(for: $0) ?? $0 }) else { return false }
             if force && !pendingForcedPicture {
                 cancelForcedPictureRetry()
                 forcedPictureRetryDeadline = CACurrentMediaTime() + 1
             }
-            pendingFrame = frame
             pendingForcedPicture = pendingForcedPicture || force
             guard let pixelBuffer = frame.corePixelBuffer else {
                 pendingFrame = nil
@@ -330,6 +367,11 @@ extension MetalPlayView {
             let cmtime = frame.cmtime
             let par = pixelBuffer.size
             let sar = pixelBuffer.aspectRatio
+            if !isIntermediate, let sourceFrame, sourceFrame.nativePresentationTimeline?.allows(sourceFrame.nativePresentationPTS, run: sourceFrame.nativePresentationRun) == false {
+                pendingFrame = nil
+                renderSource?.didDiscardLateVideoFrame()
+                return false
+            }
             if pictureInPictureActive, let pictureInPictureFrame {
                 guard pictureInPictureFrame(pixelBuffer, cmtime) else { return false }
             } else if let pixelBuffer = pixelBuffer.cvPixelBuffer, usesDisplayLayer {
@@ -355,22 +397,34 @@ extension MetalPlayView {
                     size = KSOptions.sceneSize
                 }
                 checkFormatDescription(pixelBuffer: pixelBuffer)
-                #if !os(tvOS)
-                if #available(iOS 16, *) {
-                    metalView.metalLayer.edrMetadata = frame.edrMetadata
-                }
-                #endif
-                guard metalView.draw(pixelBuffer: pixelBuffer, display: options.display, size: size) else { return false }
+                guard metalView.draw(pixelBuffer: pixelBuffer, display: options.display, size: size, frame: frame) else { return false }
                 if !displayView.isHidden {
                     displayView.isHidden = true
                     metalView.isHidden = false
                     displayView.displayLayer.flushAndRemoveImage()
                 }
             }
-            pendingFrame = nil
+            if !isIntermediate {
+                pendingFrame = nil
+                if let sourceFrame {
+                    // A seek/loop can retire the frame during native submission.
+                    // Its old timestamp must not advance the replacement clock.
+                    guard sourceFrame.nativePresentationTimeline?.didPresent(sourceFrame.nativePresentationPTS, run: sourceFrame.nativePresentationRun) != false else {
+                        renderSource?.didDiscardLateVideoFrame()
+                        return false
+                    }
+                    nativeEnhancement.acceptedSource(sourceFrame)
+                }
+            } else {
+                // Switching display surfaces may clear the pending slot. The
+                // future real frame remains owned until its own PTS is shown.
+                pendingFrame = sourceFrame
+                nativeEnhancement.acceptedIntermediate()
+            }
             pendingForcedPicture = false
             cancelForcedPictureRetry()
             self.pixelBuffer = pixelBuffer
+            lastPresentedPTS = cmtime.seconds
             renderSource?.setVideo(time: cmtime, position: frame.position)
             if !pictureInPictureActive { _ = pictureInPictureFrame?(pixelBuffer, cmtime) }
             return true
@@ -379,11 +433,15 @@ extension MetalPlayView {
 
     private func checkFormatDescription(pixelBuffer: PixelBufferProtocol) {
         if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
-            if formatDescription != nil {
+            if formatDescription != nil, !displayView.isHidden {
                 metalView.invalidateDrawable()
+                let gravity = displayView.displayLayer.videoGravity
                 displayView.removeFromSuperview()
                 displayView = AVSampleBufferDisplayView()
-                displayView.frame = frame
+                // A decoder format change must retain the host's explicit,
+                // pixel-aligned aperture instead of fitting the picture again.
+                displayView.displayLayer.videoGravity = gravity
+                displayView.frame = bounds
                 addSubview(displayView)
             }
             formatDescription = pixelBuffer.formatDescription
@@ -396,18 +454,71 @@ extension MetalPlayView {
     }
 }
 
-/// CAMetalLayer permits nextDrawable on a rendering thread. All configuration
-/// remains on the main actor; the worker only calls that acquisition API.
+/// Rendering properties and nextDrawable have one owner: the acquisition queue.
+/// In particular, replacing CAEDRMetadata while QuartzCore retains it inside
+/// nextDrawable can crash on iOS 16. Main only creates immutable snapshots.
 private final class MetalLayerDrawableProvider: @unchecked Sendable {
-    let layer: CAMetalLayer
+    struct Configuration: @unchecked Sendable {
+        // The owner is retained only for identity, never read by the worker.
+        // CGColorSpace and CAEDRMetadata are immutable retained snapshot values.
+        let owner: AnyObject?
+        let size: CGSize
+        let pixelFormat: MTLPixelFormat
+        let colorspace: CGColorSpace?
+        let extended: Bool
+        // Type erased to keep pre-iOS-16 declarations available in this package.
+        let metadata: Any?
+
+        func matches(owner: AnyObject, size: CGSize, pixelFormat: MTLPixelFormat,
+                     colorspace: CGColorSpace?, extended: Bool) -> Bool {
+            self.owner === owner && self.size == size && self.pixelFormat == pixelFormat &&
+                self.colorspace == colorspace && self.extended == extended
+        }
+
+        func cleared() -> Configuration {
+            Configuration(owner: nil, size: size, pixelFormat: pixelFormat,
+                          colorspace: nil, extended: false, metadata: nil)
+        }
+    }
+
+    private let layer: CAMetalLayer
     init(_ layer: CAMetalLayer) { self.layer = layer }
-    func acquire() -> CAMetalDrawable? { layer.nextDrawable() }
+
+    // Called only inside MetalDrawableAcquisition's serial provider closure.
+    func acquire(configuration: Configuration?) -> CAMetalDrawable? {
+        // This GCD worker has no run loop to commit an implicit transaction.
+        // Submit layer changes explicitly, without animating format changes.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let configuration {
+            if layer.drawableSize != configuration.size { layer.drawableSize = configuration.size }
+            if layer.pixelFormat != configuration.pixelFormat { layer.pixelFormat = configuration.pixelFormat }
+            if layer.colorspace != configuration.colorspace {
+                layer.colorspace = configuration.colorspace
+                KSLog("[video] CAMetalLayer colorspace \(String(describing: configuration.colorspace))")
+            }
+        }
+        #if !os(tvOS)
+        if #available(iOS 16.0, *) {
+            let extended = configuration?.extended ?? false
+            if layer.wantsExtendedDynamicRangeContent != extended {
+                layer.wantsExtendedDynamicRangeContent = extended
+                KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(extended)")
+            }
+            layer.edrMetadata = configuration?.metadata as? CAEDRMetadata
+        }
+        #endif
+        CATransaction.commit()
+        // Never keep a transaction open across the potentially blocking wait.
+        return layer.nextDrawable()
+    }
 }
 
 class MetalView: UIView {
     private let render = MetalRender()
     private let drawableAcquisition = MetalDrawableAcquisition<CAMetalDrawable>()
     private var drawableDisplay: DisplayEnum?
+    private var drawableConfiguration: MetalLayerDrawableProvider.Configuration?
     private var pendingClear = false
     private var clearRetry: DispatchWorkItem?
     private var clearEpoch: UInt64 = 0
@@ -440,6 +551,7 @@ class MetalView: UIView {
     func clear() {
         onClearRequested?()
         invalidateDrawable()
+        drawableConfiguration = drawableConfiguration?.cleared()
         pendingClear = true
         submitPendingClear()
     }
@@ -458,7 +570,8 @@ class MetalView: UIView {
 
     private func nextReadyDrawable() -> CAMetalDrawable? {
         let provider = MetalLayerDrawableProvider(metalLayer)
-        return drawableAcquisition.takeOrRequest(acquire: { provider.acquire() },
+        let configuration = drawableConfiguration
+        return drawableAcquisition.takeOrRequest(acquire: { provider.acquire(configuration: configuration) },
                                                  completion: { [weak self] in self?.drawableReady() })
     }
 
@@ -491,32 +604,36 @@ class MetalView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
     }
 
-    func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize) -> Bool {
+    func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize, frame: VideoVTBFrame? = nil) -> Bool {
         if pendingClear { invalidateDrawable() }
         guard render.hasCapacity else { return false }
         if drawableDisplay != display { invalidateDrawable(); drawableDisplay = display }
-        if metalLayer.drawableSize != size { invalidateDrawable(); metalLayer.drawableSize = size }
         let pixelFormat = KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
-        if metalLayer.pixelFormat != pixelFormat { invalidateDrawable(); metalLayer.pixelFormat = pixelFormat }
         let colorspace = pixelBuffer.colorspace
-        if colorspace != nil, metalLayer.colorspace != colorspace {
+        var extended = false
+        #if !os(tvOS)
+        if #available(iOS 16.0, *), let name = colorspace?.name, name != CGColorSpace.sRGB {
+            #if os(macOS)
+            extended = window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0 > 1.0
+            #else
+            extended = true
+            #endif
+        }
+        #endif
+        let owner: AnyObject = frame.map { $0 as AnyObject } ?? pixelBuffer
+        if drawableConfiguration?.matches(owner: owner, size: size, pixelFormat: pixelFormat,
+                                           colorspace: colorspace, extended: extended) != true {
             invalidateDrawable()
-            metalLayer.colorspace = colorspace
-            KSLog("[video] CAMetalLayer colorspace \(String(describing: colorspace))")
+            var metadata: Any?
             #if !os(tvOS)
             if #available(iOS 16.0, *) {
-                if let name = colorspace?.name, name != CGColorSpace.sRGB {
-                    #if os(macOS)
-                    metalLayer.wantsExtendedDynamicRangeContent = window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0 > 1.0
-                    #else
-                    metalLayer.wantsExtendedDynamicRangeContent = true
-                    #endif
-                } else {
-                    metalLayer.wantsExtendedDynamicRangeContent = false
-                }
-                KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(metalLayer.wantsExtendedDynamicRangeContent)")
+                metadata = frame?.edrMetadata
             }
             #endif
+            // Retrying the same frame keeps its metadata snapshot and epoch.
+            // Another frame must not consume a ready drawable with old metadata.
+            drawableConfiguration = .init(owner: owner, size: size, pixelFormat: pixelFormat,
+                                          colorspace: colorspace, extended: extended, metadata: metadata)
         }
         guard let drawable = nextReadyDrawable() else { return false }
         return render.draw(pixelBuffer: pixelBuffer, display: display, drawable: drawable)

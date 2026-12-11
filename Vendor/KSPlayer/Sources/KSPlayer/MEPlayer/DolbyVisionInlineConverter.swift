@@ -7,13 +7,16 @@ final class DolbyVisionInlineConverter {
     enum Failure: Error { case malformedNAL, missingRPU, allocation }
     private let annexB: Bool
     private let lengthFieldBytes: Int
+    private let allowsHDR10Base: Bool
     private let convert: (Data) throws -> Data
     private let flush: () -> Void
     private var seeded: (input: Data, output: Data, pts: Int64, dts: Int64, position: Int64)?
 
-    init(annexB: Bool, lengthFieldBytes: Int, convert: @escaping (Data) throws -> Data, flush: @escaping () -> Void) {
+    init(annexB: Bool, lengthFieldBytes: Int, allowsHDR10Base: Bool = false,
+         convert: @escaping (Data) throws -> Data, flush: @escaping () -> Void) {
         self.annexB = annexB
         self.lengthFieldBytes = lengthFieldBytes
+        self.allowsHDR10Base = allowsHDR10Base
         self.convert = convert
         self.flush = flush
     }
@@ -36,6 +39,14 @@ final class DolbyVisionInlineConverter {
             units = parsed
         }
         let rpus = units.filter { $0.count > 2 && (($0[0] >> 1) & 63) == 62 }
+        if rpus.isEmpty, allowsHDR10Base,
+           units.allSatisfy({ $0.count >= 2 && $0[0] & 0x81 == 0 && $0[1] & 0xf8 == 0
+               && $0[1] & 7 != 0 && ($0[0] >> 1) < 62 }),
+           units.contains(where: { ($0[0] >> 1) < 32 }) {
+            // Some P7 remuxes contain entire sections authored as ordinary
+            // HDR10. Profile 8.1 permits their original PQ base samples.
+            return data
+        }
         guard rpus.count == 1 else { throw Failure.missingRPU }
         let converted = try convert(rpus[0])
         guard converted.count > 2, ((converted[0] >> 1) & 63) == 62 else { throw Failure.malformedNAL }

@@ -127,7 +127,9 @@ public class AudioEnginePlayer: AudioOutput {
             timePitch.rate
         }
         set {
-            timePitch.rate = min(32, max(1 / 32, newValue))
+            let rate = min(32, max(1 / 32, newValue))
+            timePitch.rate = rate
+            timePitch.bypass = rate == 1
         }
     }
 
@@ -151,6 +153,9 @@ public class AudioEnginePlayer: AudioOutput {
 
     public required init() {
         engine.attach(timePitch)
+        // Preserve the running graph when the viewer changes speed. At 1x
+        // the time-pitch unit can pass PCM through without stretching it.
+        timePitch.bypass = true
         if let audioUnit = engine.outputNode.audioUnit {
             addRenderNotify(audioUnit: audioUnit)
         }
@@ -175,10 +180,10 @@ public class AudioEnginePlayer: AudioOutput {
         let isRunning = engine.isRunning
         engine.stop()
         engine.reset()
-        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] _, timestamp, frameCount, audioBufferList in
-            if timestamp.pointee.mSampleTime == 0 {
-                return noErr
-            }
+        if let sourceNode { engine.detach(sourceNode) }
+        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] _, _, frameCount, audioBufferList in
+            // Zero is the first valid render timestamp after start/reset.
+            // Returning without filling it exposes stale/undefined PCM on seek.
             self?.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(audioBufferList), numberOfFrames: frameCount)
             return noErr
         }
@@ -226,11 +231,18 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func flush() {
+        // Stop callbacks before releasing their current frame. Pause alone
+        // retains time-pitch/mixer lookahead: those old samples would otherwise
+        // play while the replacement timeline already drives the video clock.
+        let wasRunning = engine.isRunning
+        if wasRunning { engine.pause() }
+        engine.reset()
         currentRender = nil
         #if !os(macOS)
         // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
         outputLatency = AVAudioSession.sharedInstance().outputLatency
         #endif
+        if wasRunning { play() }
     }
 
     private func addRenderNotify(audioUnit: AudioUnit) {

@@ -90,6 +90,7 @@ native_env = dict(os.environ, TVBOX_FFMPEG_SLICES='ios',
                   TVBOX_FFMPEG_CACHE=str(root / 'build/FFmpeg/cache'))
 subprocess.run(['bash', str(root / 'Scripts/build-ios-disc.sh')], cwd=root, env=native_env, check=True)
 subprocess.run(['bash', str(root / 'Scripts/build-apple-ffmpeg.sh')], cwd=root, env=native_env, check=True)
+subprocess.run(['bash', str(root / 'Scripts/build-ios-libass.sh')], cwd=root, check=True)
 subprocess.run([sys.executable, str(root / 'Scripts/prepare-ios-asr.py')], cwd=root, check=True)
 subprocess.run([sys.executable, str(root / 'Scripts/generate-ios-project.py')], cwd=root, check=True)
 if out.is_symlink():
@@ -103,7 +104,7 @@ snapshot = {p: hashlib.sha256((root / p).read_bytes()).hexdigest()
             for p in sorted(set(paths)) if p and (root / p).is_file()}
 (out / 'source-sha256-before.json').write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + '\n')
 native_inputs = {}
-for directory in ['build/FFmpeg/FFmpeg.xcframework', 'Vendor/DiscNative/DiscNative.xcframework',
+for directory in ['build/FFmpeg/FFmpeg.xcframework', 'Vendor/DiscNative/DiscNative.xcframework', 'Vendor/LibASS/LibASS.xcframework',
                   'Vendor/NativeASR/TVASR.xcframework']:
     for path in sorted((root / directory).rglob('*')):
         if path.is_file():

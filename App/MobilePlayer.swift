@@ -165,12 +165,13 @@ struct MobilePlayerView: View {
                 let primary = PlayerSubtitlePresentation(lines: session.subtitles.lines,
                     styledParts: external ? session.subtitles.styledParts : session.engine.subtitleStyledParts,
                     sourceTime: external ? session.subtitles.styledSourceTime : session.engine.subtitleSourceTime,
-                    bitmaps: session.engine.subtitleBitmaps)
+                    bitmaps: session.engine.subtitleBitmaps, rendersASS: session.engine.subtitleASSRendered)
                 let usesAI = !session.aiSubtitles.lines.isEmpty
                 let secondary = PlayerSubtitlePresentation(lines: usesAI ? session.aiSubtitles.lines : session.engine.secondarySubtitleLines,
                     styledParts: usesAI ? [] : session.engine.secondarySubtitleStyledParts,
                     sourceTime: session.engine.secondarySubtitleSourceTime,
-                    bitmaps: usesAI ? [] : session.engine.secondarySubtitleBitmaps)
+                    bitmaps: usesAI ? [] : session.engine.secondarySubtitleBitmaps,
+                    rendersASS: !usesAI && session.engine.secondarySubtitleASSRendered)
                 PlayerCombinedSubtitleOverlay(primary: primary, secondary: secondary,
                     pictureSize: session.engine.presentationSize, fills: fillsScreen, videoAspect: videoAspect).playerBleed(!inline)
                 // The artwork dissolves into the first frame.
@@ -1290,6 +1291,8 @@ struct MobilePlayerView: View {
                     }
                 }
                 decoderChoices
+                Divider()
+                PlayerVideoEnhancementControls(engine: session.engine, upscale: $upscalesVideo, smooth: $smoothsVideo)
             }
         }
     }

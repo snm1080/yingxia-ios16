@@ -19,13 +19,19 @@ class SubtitleDecode: DecodeProtocol {
     private var subtitle = AVSubtitle()
     private var startTime = TimeInterval(0)
     private let assParse = AssParse()
+    private let assData: ASSSubtitleData?
     required init(assetTrack: FFmpegAssetTrack, options: KSOptions) {
-        startTime = assetTrack.startTime.seconds
+        assData = ["ass", "ssa"].contains(assetTrack.codecName.lowercased()) ? assetTrack.assSubtitleData : nil
+        startTime = assetTrack.subtitleTimelineOrigin ?? assetTrack.startTime.seconds
         do {
             codecContext = try assetTrack.createContext(options: options)
+            codecContext?.pointee.pkt_timebase = assetTrack.timebase.rational
             if let pointer = codecContext?.pointee.subtitle_header {
                 let subtitleHeader = String(cString: pointer)
                 _ = assParse.canParse(scanner: Scanner(string: subtitleHeader))
+                if let size = codecContext?.pointee.subtitle_header_size, size > 0 {
+                    assData?.configure(header: Data(bytes: pointer, count: Int(size)))
+                }
             }
         } catch {
             KSLog(error as CustomStringConvertible)
@@ -43,17 +49,28 @@ class SubtitleDecode: DecodeProtocol {
         if gotsubtitle == 0 {
             return
         }
+        defer { avsubtitle_free(&subtitle) }
         let timestamp = packet.timestamp
-        var start = packet.assetTrack.timebase.cmtime(for: timestamp).seconds + TimeInterval(subtitle.start_display_time) / 1000.0
-        if start >= startTime {
-            start -= startTime
-        }
+        // For PGS split across packets, FFmpeg keeps the composition time
+        // even when the packet that completes the display has a different PTS.
+        guard subtitle.pts != .min || timestamp != .min else { return }
+        let presentationTime = subtitle.pts != .min ? Double(subtitle.pts) / Double(AV_TIME_BASE)
+            : packet.assetTrack.timebase.cmtime(for: timestamp).seconds
+        let start = presentationTime - startTime + TimeInterval(subtitle.start_display_time) / 1000
         var duration = 0.0
-        if subtitle.end_display_time != UInt32.max {
+        if subtitle.end_display_time != UInt32.max, subtitle.end_display_time >= subtitle.start_display_time {
             duration = TimeInterval(subtitle.end_display_time - subtitle.start_display_time) / 1000.0
         }
         if duration == 0, packet.duration != 0 {
             duration = packet.assetTrack.timebase.cmtime(for: packet.duration).seconds
+        }
+        if let assData {
+            for index in 0 ..< Int(subtitle.num_rects) {
+                if let raw = subtitle.rects[index]?.pointee.ass {
+                    assData.append(Data(bytes: raw, count: strlen(raw)), start: start,
+                                   duration: duration > 0 ? duration : 10)
+                }
+            }
         }
         var parts = text(subtitle: subtitle)
         /// 不用preSubtitleFrame来进行更新end。而是插入一个空的字幕来更新字幕。
@@ -72,10 +89,9 @@ class SubtitleDecode: DecodeProtocol {
             frame.timestamp = timestamp
             completionHandler(.success(frame))
         }
-        avsubtitle_free(&subtitle)
     }
 
-    func doFlushCodec() {}
+    func doFlushCodec() { assData?.resetEvents() }
 
     func shutdown() {
         scale.shutdown()

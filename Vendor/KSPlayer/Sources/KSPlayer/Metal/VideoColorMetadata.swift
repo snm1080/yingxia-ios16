@@ -3,6 +3,19 @@ import FFmpegKit
 import Foundation
 
 enum VideoColorMetadata {
+    /// The display scaler may sample the allocation's extended border. Populate
+    /// it from this frame's outer pixels before publishing a pooled buffer; never
+    /// crop or change the active picture. Most buffers have no extended region.
+    static func fillDisplayEdges(_ buffer: CVPixelBuffer) {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+              format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return }
+        var left = 0, right = 0, top = 0, bottom = 0
+        CVPixelBufferGetExtendedPixels(buffer, &left, &right, &top, &bottom)
+        guard left > 0 || right > 0 || top > 0 || bottom > 0 else { return }
+        CVPixelBufferFillExtendedPixels(buffer)
+    }
+
     static func isFullRange(pixelFormat: OSType, attachment: Bool?) -> Bool {
         switch pixelFormat {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8PlanarFullRange,

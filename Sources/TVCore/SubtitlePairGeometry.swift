@@ -38,10 +38,22 @@ public enum SubtitlePairGeometry {
 }
 
 public enum SubtitleBitmapGeometry {
-    public static func rectangle(origin: CGPoint, imageSize: CGSize, canvasSize: CGSize, picture: CGRect) -> CGRect? {
+    public static func rectangle(origin: CGPoint, imageSize: CGSize, canvasSize: CGSize, picture: CGRect,
+                                 isPGS: Bool = false, viewport: CGRect? = nil) -> CGRect? {
         guard canvasSize.width > 0, canvasSize.height > 0, imageSize.width > 0, imageSize.height > 0,
               [origin.x, origin.y, imageSize.width, imageSize.height, canvasSize.width, canvasSize.height,
                picture.minX, picture.minY, picture.width, picture.height].allSatisfy(\.isFinite) else { return nil }
+        var picture = picture
+        if isPGS {
+            // PGS uses square authored pixels. Fit the entire subtitle canvas into the visible
+            // video intersection; independently stretching axes distorts glyphs on cropped movies.
+            let area = viewport.map { picture.intersection($0) } ?? picture
+            guard !area.isEmpty, !area.isNull, !area.isInfinite else { return nil }
+            let scale = min(area.width / canvasSize.width, area.height / canvasSize.height)
+            picture = CGRect(x: area.midX - canvasSize.width * scale / 2,
+                y: area.midY - canvasSize.height * scale / 2,
+                width: canvasSize.width * scale, height: canvasSize.height * scale)
+        }
         return CGRect(x: picture.minX + origin.x * picture.width / canvasSize.width,
             y: picture.minY + origin.y * picture.height / canvasSize.height,
             width: imageSize.width * picture.width / canvasSize.width, height: imageSize.height * picture.height / canvasSize.height)

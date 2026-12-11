@@ -10,58 +10,79 @@ enum VideoNALFormat {
         return bytes.starts(with: [0, 0, 1]) || bytes.starts(with: [0, 0, 0, 1])
     }
 
-    static func annexBUnits(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
-        var starts: [(offset: Int, payload: Int)] = []
-        var index = 0
-        while index + 2 < bytes.count {
-            if bytes[index] == 0, bytes[index + 1] == 0 {
-                if bytes[index + 2] == 1 {
-                    starts.append((index, index + 3)); index += 3; continue
-                } else if index + 3 < bytes.count, bytes[index + 2] == 0, bytes[index + 3] == 1 {
-                    starts.append((index, index + 4)); index += 4; continue
-                }
+    private static func forEachAnnexBUnit(_ data: Data,
+                                          _ visit: (UnsafePointer<UInt8>, Int) throws -> Void) rethrows {
+        try data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress, bytes.count >= 3 else { return }
+            var payload: Int?
+            func emit(until limit: Int) throws {
+                guard let payload else { return }
+                var end = limit
+                while end > payload, base[end - 1] == 0 { end -= 1 }
+                if end > payload { try visit(base + payload, end - payload) }
             }
-            index += 1
-        }
-        return starts.enumerated().compactMap { offset, start in
-            var end = offset + 1 < starts.count ? starts[offset + 1].offset : bytes.count
-            // Annex B trailing_zero_8bits are outside the NAL unit.
-            while end > start.payload, bytes[end - 1] == 0 { end -= 1 }
-            return end > start.payload ? Data(bytes[start.payload ..< end]) : nil
+            // TS packets can contain a full 4K picture. Skip directly to candidate
+            // start codes and pass slices of the packet to the consumer.
+            var index = 2
+            while index < bytes.count,
+                  let marker = memchr(base + index, 1, bytes.count - index) {
+                let end = base.distance(to: marker.assumingMemoryBound(to: UInt8.self))
+                if base[end - 1] == 0, base[end - 2] == 0 {
+                    try emit(until: end - 2)
+                    payload = end + 1
+                }
+                index = end + 1
+            }
+            try emit(until: bytes.count)
         }
     }
 
+    static func annexBUnits(_ data: Data) -> [Data] {
+        var units: [Data] = []
+        forEachAnnexBUnit(data) { units.append(Data(bytes: $0, count: $1)) }
+        return units
+    }
+
+    static func startsWithHEVCRandomAccessPicture(_ data: Data) -> Bool {
+        var firstPictureType: UInt8?
+        forEachAnnexBUnit(data) { unit, count in
+            guard firstPictureType == nil, count >= 3 else { return }
+            let type = (unit[0] >> 1) & 63
+            if type < 32 { firstPictureType = type }
+        }
+        guard let firstPictureType else { return false }
+        return (16 ... 21).contains(firstPictureType)
+    }
+
     static func sampleData(_ data: Data, annexB: Bool, lengthFieldBytes: Int) throws -> Data {
-        let units: [Data]
-        if annexB {
-            units = annexBUnits(data)
-            guard !units.isEmpty else { throw InvalidSample.malformedNAL }
-        } else {
-            guard [1, 2, 3, 4].contains(lengthFieldBytes) else { throw InvalidSample.malformedNAL }
-            let bytes = [UInt8](data)
-            var parsed: [Data] = []
-            var offset = 0
-            while offset < bytes.count {
-                guard offset + lengthFieldBytes <= bytes.count else { throw InvalidSample.malformedNAL }
-                var length = 0
-                for index in 0 ..< lengthFieldBytes { length = (length << 8) | Int(bytes[offset + index]) }
-                offset += lengthFieldBytes
-                guard length > 0, length <= bytes.count - offset else { throw InvalidSample.malformedNAL }
-                parsed.append(Data(bytes[offset ..< offset + length]))
-                offset += length
-            }
-            guard !parsed.isEmpty else { throw InvalidSample.malformedNAL }
-            units = parsed
-        }
         var result = Data()
-        result.reserveCapacity(data.count + units.count)
-        for unit in units {
-            guard unit.count <= UInt32.max else { throw InvalidSample.malformedNAL }
-            var length = UInt32(unit.count).bigEndian
-            withUnsafeBytes(of: &length) { result.append(contentsOf: $0) }
-            result.append(unit)
+        result.reserveCapacity(data.count)
+        func appendUnit(_ start: UnsafePointer<UInt8>, _ count: Int) throws {
+            guard let length = UInt32(exactly: count) else { throw InvalidSample.malformedNAL }
+            var prefix = length.bigEndian
+            withUnsafeBytes(of: &prefix) { result.append(contentsOf: $0) }
+            result.append(start, count: count)
         }
+        if annexB {
+            try forEachAnnexBUnit(data, appendUnit)
+        } else {
+            guard (1...4).contains(lengthFieldBytes) else { throw InvalidSample.malformedNAL }
+            try data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var offset = 0
+                while offset < bytes.count {
+                    guard bytes.count - offset >= lengthFieldBytes else { throw InvalidSample.malformedNAL }
+                    var length = 0
+                    for index in 0 ..< lengthFieldBytes { length = (length << 8) | Int(bytes[offset + index]) }
+                    offset += lengthFieldBytes
+                    guard length > 0, length <= bytes.count - offset else { throw InvalidSample.malformedNAL }
+                    try appendUnit(bytes.baseAddress! + offset, length)
+                    offset += length
+                }
+            }
+        }
+        guard !result.isEmpty else { throw InvalidSample.malformedNAL }
         return result
     }
 
@@ -134,9 +155,12 @@ enum VideoNALFormat {
                                       extensions: CFDictionary?) -> CMFormatDescription? {
         let isHEVC = codec == kCMVideoCodecType_HEVC
         guard isHEVC || codec == kCMVideoCodecType_H264 else { return nil }
-        let units = annexBUnits(parameterSets).filter { unit in
-            guard let first = unit.first else { return false }
-            return isHEVC ? [32, 33, 34, 39, 40].contains((first >> 1) & 0x3f) : [7, 8].contains(first & 0x1f)
+        var units: [Data] = []
+        forEachAnnexBUnit(parameterSets) { start, count in
+            let first = start.pointee
+            if isHEVC ? [32, 33, 34, 39, 40].contains((first >> 1) & 0x3f) : [7, 8].contains(first & 0x1f) {
+                units.append(Data(bytes: start, count: count))
+            }
         }
         let kinds = Set(units.compactMap { unit in unit.first.map { isHEVC ? ($0 >> 1) & 0x3f : $0 & 0x1f } })
         guard isHEVC ? kinds.isSuperset(of: [32, 33, 34]) : kinds.isSuperset(of: [7, 8]) else { return nil }

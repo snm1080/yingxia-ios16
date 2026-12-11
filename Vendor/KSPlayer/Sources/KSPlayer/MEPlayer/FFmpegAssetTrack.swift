@@ -12,6 +12,8 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public let codecName: String
     public var name: String = ""
     public private(set) var languageCode: String?
+    /// Stable subtitle role across episodes; never includes the demuxer's stream index.
+    public private(set) var subtitleRendition: String?
     public var nominalFrameRate: Float = 0
     public private(set) var avgFrameRate = Timebase.defaultValue
     public private(set) var realFrameRate = Timebase.defaultValue
@@ -20,6 +22,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public let formatName: String?
     public let bitDepth: Int32
     private var stream: UnsafeMutablePointer<AVStream>?
+    private let streamLock = NSLock()
     var startTime = CMTime.zero
     var codecpar: AVCodecParameters
     var timebase: Timebase = .defaultValue
@@ -28,15 +31,20 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public let audioDescriptor: AudioDescriptor?
     // subtitle
     public let isImageSubtitle: Bool
+    /// Movie origin for subtitle presentation. A stream's own first packet can be much later.
+    var subtitleTimelineOrigin: TimeInterval?
+    public let assSubtitleData = ASSSubtitleData()
     public var delay: TimeInterval = 0
     var subtitle: SyncPlayerItemTrack<SubtitleFrame>?
     // video
+    var isDefaultVideo = false
     public private(set) var rotation: Int16 = 0
     public var dovi: DOVIDecoderConfigurationRecord?
     /// Separate UHD residual layers are not independent video choices.
     public internal(set) var isDolbyVisionEnhancementLayer = false
     public internal(set) var hasDolbyVisionEnhancementLayer = false
     public internal(set) var convertsDolbyVisionP7ToP81 = false
+    public internal(set) var usesHDR10BaseForRetimedDolbyVision = false
     var requiresNativeDolbyVision: Bool { dovi?.dv_profile == 5 || convertsDolbyVisionP7ToP81 }
     public let fieldOrder: FFmpegFieldOrder
     public let formatDescription: CMFormatDescription?
@@ -82,6 +90,8 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         guard let codecpar = stream.pointee.codecpar?.pointee else { return nil }
         self.init(codecpar: codecpar)
         self.stream = stream
+        isDefaultVideo = mediaType == .video && stream.pointee.disposition & AV_DISPOSITION_DEFAULT != 0
+            && stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
         let metadata = toDictionary(stream.pointee.metadata)
         if let value = metadata["variant_bitrate"] ?? metadata["BPS"], let bitRate = Int64(value) {
             self.bitRate = bitRate
@@ -125,6 +135,12 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         }
         // AV_DISPOSITION_DEFAULT
         if mediaType == .subtitle {
+            let disposition = stream.pointee.disposition
+            var roles: [String] = []
+            if disposition & AV_DISPOSITION_FORCED != 0 { roles.append("forced") }
+            if disposition & AV_DISPOSITION_HEARING_IMPAIRED != 0 { roles.append("sdh") }
+            if disposition & AV_DISPOSITION_COMMENT != 0 { roles.append("commentary") }
+            subtitleRendition = "embedded" + (roles.isEmpty ? "" : ":" + roles.joined(separator: "+"))
             isEnabled = !isImageSubtitle || stream.pointee.disposition & AV_DISPOSITION_FORCED == AV_DISPOSITION_FORCED
             if stream.pointee.disposition & AV_DISPOSITION_HEARING_IMPAIRED == AV_DISPOSITION_HEARING_IMPAIRED {
                 name += "(hearing impaired)"
@@ -362,29 +378,47 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
 
     public var isEnabled: Bool {
         get {
-            if isDolbyVisionEnhancementLayer { return false }
-            return stream?.pointee.discard == AVDISCARD_DEFAULT
+            streamLock.withLock {
+                if isDolbyVisionEnhancementLayer { return false }
+                return stream?.pointee.discard == AVDISCARD_DEFAULT
+            }
         }
         set {
-            if isDolbyVisionEnhancementLayer {
-                // Retain RPU demuxing while never selecting residual pixels.
-                stream?.pointee.discard = AVDISCARD_DEFAULT
-                return
+            streamLock.withLock {
+                if isDolbyVisionEnhancementLayer {
+                    // Retain RPU demuxing while never selecting residual pixels.
+                    stream?.pointee.discard = AVDISCARD_DEFAULT
+                    return
+                }
+                var discard = newValue ? AVDISCARD_DEFAULT : AVDISCARD_ALL
+                if mediaType == .subtitle, !isImageSubtitle {
+                    discard = AVDISCARD_DEFAULT
+                }
+                stream?.pointee.discard = discard
             }
-            var discard = newValue ? AVDISCARD_DEFAULT : AVDISCARD_ALL
-            if mediaType == .subtitle, !isImageSubtitle {
-                discard = AVDISCARD_DEFAULT
-            }
-            stream?.pointee.discard = discard
         }
+    }
+
+    /// Track menus and delayed callbacks may outlive the demuxer, including a
+    /// native failure that closes before its main-thread notification arrives.
+    /// Detach under the accessor lock before freeing the owning format context.
+    func invalidateStream() {
+        streamLock.withLock { stream = nil }
+        closedCaptionsTrack?.invalidateStream()
     }
 }
 
 extension FFmpegAssetTrack {
     var pixelFormatType: OSType? {
         let format = AVPixelFormat(codecpar.format)
-        if codecpar.codec_id == AV_CODEC_ID_AV1, format == AV_PIX_FMT_YUV420P {
-            return AV_PIX_FMT_NV12.osType(fullRange: codecpar.color_range == AVCOL_RANGE_JPEG)
+        if format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P {
+            // Keep ordinary 8-bit pictures on the native bi-planar display
+            // path, including HEVC/H264. This avoids the extra legacy y420
+            // conversion when the system compositor scales into letterboxing.
+            // It also gives hardware and software output the same range/layout.
+            let full = format == AV_PIX_FMT_YUVJ420P || codecpar.color_range == AVCOL_RANGE_JPEG
+                || formatDescription?.fullRangeVideo == true
+            return AV_PIX_FMT_NV12.osType(fullRange: full)
         }
         return format.osType(fullRange: formatDescription?.fullRangeVideo ?? false)
     }

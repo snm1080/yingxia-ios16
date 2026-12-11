@@ -32,7 +32,7 @@ class FFmpegDecode: DecodeProtocol {
         filter = MEFilter(timebase: assetTrack.timebase, isAudio: assetTrack.mediaType == .audio, nominalFrameRate: assetTrack.nominalFrameRate, options: options)
         if assetTrack.mediaType == .video {
             frameChange = VideoSwresample(fps: assetTrack.nominalFrameRate, isDovi: assetTrack.dovi != nil,
-                                          preferBiPlanar420: assetTrack.codecpar.codec_id == AV_CODEC_ID_AV1)
+                                          preferBiPlanar420: true)
         } else {
             frameChange = AudioSwresample(audioDescriptor: assetTrack.audioDescriptor!)
         }
@@ -46,6 +46,7 @@ class FFmpegDecode: DecodeProtocol {
         guard prepareLivePacket(packet) else { return }
         let sendResult = avcodec_send_packet(codecContext, packet.corePacket)
         if sendResult < 0, sendResult != AVError.tryAgain.code {
+            if shouldResynchronizeDTSHDOrphan(packet: packet, error: sendResult) { return }
             if shouldResynchronizePacket(mediaType: packet.assetTrack.mediaType, error: sendResult) { return }
             completionHandler(.failure(NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: sendResult)))
             return
@@ -253,6 +254,20 @@ class FFmpegDecode: DecodeProtocol {
             return false
         }
         liveResynchronizationPackets = 8
+        return true
+    }
+
+    private func shouldResynchronizeDTSHDOrphan(packet: Packet, error: Int32) -> Bool {
+        // A Blu-ray seek may start on a DTS-HD extension access unit before
+        // its required core. FFmpeg reports EINVAL for this undecodable tail.
+        // Keep the existing finite startup/seek allowance; successful audio
+        // closes it. Valid standalone extensions still take the success path.
+        guard audioResynchronizationPackets > 0, error == AVError.invalidArgument.code,
+              packet.assetTrack.mediaType == .audio,
+              packet.assetTrack.codecpar.codec_id == AV_CODEC_ID_DTS,
+              let core = packet.corePacket?.pointee, core.size >= 10, let data = core.data,
+              data[0] == 0x64, data[1] == 0x58, data[2] == 0x20, data[3] == 0x25 else { return false }
+        audioResynchronizationPackets -= 1
         return true
     }
 

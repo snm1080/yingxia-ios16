@@ -178,17 +178,19 @@ struct PlayerSubtitlePresentation {
     var styledParts: [SubtitlePart] = []
     var sourceTime = 0.0
     var bitmaps: [KSPlaybackSubtitleBitmap] = []
+    /// libass already drew the authored ASS; text parts would duplicate it.
+    var rendersASS = false
 
     func dialogueParts(style: SubtitleStyle) -> [SubtitlePart] {
-        guard !style.overrideAssStyle else { return [] }
+        guard !rendersASS, !style.overrideAssStyle else { return [] }
         return styledParts.filter { NativeStyledSubtitleGeometry.isDialogue($0) && $0.text != nil &&
             $0.animation.opacity(at: sourceTime - $0.start, duration: max(0, $0.end - $0.start)) > 0 }
     }
     func authoredParts(style: SubtitleStyle) -> [SubtitlePart] {
-        style.overrideAssStyle ? [] : styledParts.filter { !NativeStyledSubtitleGeometry.isDialogue($0) }
+        rendersASS || style.overrideAssStyle ? [] : styledParts.filter { !NativeStyledSubtitleGeometry.isDialogue($0) }
     }
     func plainLines(style: SubtitleStyle) -> [String] {
-        style.overrideAssStyle || styledParts.isEmpty ? lines : []
+        rendersASS ? [] : (style.overrideAssStyle || styledParts.isEmpty ? lines : [])
     }
 }
 
@@ -235,13 +237,13 @@ struct PlayerCombinedSubtitleOverlay: View {
             .onReceive(NotificationCenter.default.publisher(for: SubtitleStyle.changed)) { _ in style = SubtitleStyle.load() }
     }
     private func bitmapRectangle(_ bitmap: KSPlaybackSubtitleBitmap, picture: CGRect) -> CGRect? {
-        SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size, canvasSize: bitmap.canvasSize, picture: picture)
+        SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size, canvasSize: bitmap.canvasSize, picture: picture, isPGS: bitmap.isPGS, viewport: picture)
     }
     private func dialogueBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect) -> [KSPlaybackSubtitleBitmap] {
-        bitmaps.filter { bitmapRectangle($0, picture: picture).map { SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false }
+        bitmaps.filter { !$0.isASS && (bitmapRectangle($0, picture: picture).map { SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false) }
     }
     private func authoredBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect) -> [KSPlaybackSubtitleBitmap] {
-        bitmaps.filter { bitmapRectangle($0, picture: picture).map { !SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false }
+        bitmaps.filter { $0.isASS || (bitmapRectangle($0, picture: picture).map { !SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false) }
     }
 }
 

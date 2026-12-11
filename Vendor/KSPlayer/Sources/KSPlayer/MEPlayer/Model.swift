@@ -33,6 +33,19 @@ public protocol OutputRenderSourceDelegate: AnyObject {
     func getAudioOutputRender() -> AudioFrame?
     func setAudio(time: CMTime, position: Int64)
     func setVideo(time: CMTime, position: Int64)
+    func didDiscardLateVideoFrame()
+    func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot?
+}
+
+public struct KSVideoEnhancementSnapshot {
+    let generation: UInt64
+    let mediaTime: Double
+    let frames: [VideoVTBFrame]
+}
+
+public extension OutputRenderSourceDelegate {
+    func didDiscardLateVideoFrame() {}
+    func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot? { nil }
 }
 
 protocol CodecCapacityDelegate: AnyObject {
@@ -196,6 +209,22 @@ extension Timebase {
 final class Packet: ObjectQueueItem {
     /// Track timeline when this packet entered its decode queue.
     var decodeGeneration: UInt64?
+    var nativePresentationTimeline: NativeVideoPresentationTimeline?
+    var nativePresentationRun: UInt64 = 0
+    var needsNativePresentationOrder: Bool {
+        assetTrack.nominalFrameRate >= 59 && max(assetTrack.codecpar.width, assetTrack.codecpar.height) >= 3840
+    }
+    var nativePresentationDTS: Int64? {
+        guard let raw = corePacket?.pointee, raw.dts != Int64.min,
+              raw.flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD) == 0,
+              timebase.num > 0, timebase.den > 0 else { return nil }
+        return raw.dts
+    }
+    var nativePresentationPTS: Int64? {
+        guard let dts = nativePresentationDTS, let raw = corePacket?.pointee,
+              raw.pts != Int64.min, raw.pts >= dts else { return nil }
+        return raw.pts
+    }
     var duration: Int64 = 0
     var timestamp: Int64 = 0
     var position: Int64 = 0
@@ -421,6 +450,10 @@ public final class AudioFrame: MEFrame {
 }
 
 public final class VideoVTBFrame: MEFrame {
+    var nativePresentationReorderDepth = 0
+    var nativePresentationTimeline: NativeVideoPresentationTimeline?
+    var nativePresentationPTS: Int64?
+    var nativePresentationRun: UInt64 = 0
     public var timebase = Timebase.defaultValue
     // 交叉视频的duration会不准，直接减半了
     public var duration: Int64 = 0

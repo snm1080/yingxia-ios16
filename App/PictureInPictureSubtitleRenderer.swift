@@ -74,7 +74,7 @@ import TVCore
         drawings += authored(second, picture: picture, style: style, secondary: true)
         for bitmap in main.bitmaps + second.bitmaps {
             guard let rectangle = bitmapRectangle(bitmap, picture: picture),
-                  !paired || !SubtitleBitmapGeometry.isBottomDialogue(rectangle, in: picture) else { continue }
+                  !paired || bitmap.isASS || !SubtitleBitmapGeometry.isBottomDialogue(rectangle, in: picture) else { continue }
             drawings.append(Drawing(image: bitmapImage(bitmap.image), rectangle: rectangle, opacity: style.opacity))
         }
         drawings = drawings.filter { $0.opacity > 0 && !$0.rectangle.isEmpty && $0.rectangle.intersects(picture) }
@@ -242,12 +242,12 @@ import TVCore
 
     private func bitmapRectangle(_ bitmap: KSPlaybackSubtitleBitmap, picture: CGRect) -> CGRect? {
         SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size,
-            canvasSize: bitmap.canvasSize, picture: picture)
+            canvasSize: bitmap.canvasSize, picture: picture, isPGS: bitmap.isPGS, viewport: picture)
     }
     private func bottomBitmaps(_ values: [KSPlaybackSubtitleBitmap], picture: CGRect) -> [KSPlaybackSubtitleBitmap] {
-        values.filter { bitmapRectangle($0, picture: picture).map {
+        values.filter { !$0.isASS && (bitmapRectangle($0, picture: picture).map {
             SubtitleBitmapGeometry.isBottomDialogue($0, in: picture)
-        } ?? false }
+        } ?? false) }
     }
     private func bitmapImage(_ image: UIImage) -> CGImage {
         if image.imageOrientation == .up, let cgImage = image.cgImage { return cgImage }

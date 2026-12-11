@@ -42,6 +42,7 @@ def main():
     link = ROOT / 'Vendor/FFmpeg/FFmpeg.xcframework'
     if not link.exists() and not link.is_symlink():
         link.symlink_to('../../build/FFmpeg/FFmpeg.xcframework', target_is_directory=True)
+    subprocess.run(['bash', 'Scripts/build-ios-libass.sh'], cwd=ROOT, check=True)
     subprocess.run([sys.executable, 'Scripts/prepare-ios-asr.py'], cwd=ROOT, check=True)
     subprocess.run([sys.executable, 'Scripts/generate-ios-project.py'], cwd=ROOT, check=True)
     resolved = ROOT / 'Yingxia-iOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved'
