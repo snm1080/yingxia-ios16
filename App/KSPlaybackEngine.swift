@@ -179,6 +179,11 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         return snapshot
     }
     var seekable: Bool { core?.seekable == true }
+    var boostVideoLag: Double? {
+        guard let core, hasPresentedPicture, !seeking, core.loadState == .playable,
+              let diff = core.dynamicInfo?.audioVideoSyncDiff, diff.isFinite else { return nil }
+        return max(0, -diff)
+    }
     /// Direct picture time avoids a prefilling audio queue advancing danmaku ahead of the frame.
     var displayPosition: Double {
         guard let core else { return position }

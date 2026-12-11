@@ -786,7 +786,8 @@ import TVCore
                 self.transfer.received = bytes
                 self.transfer.required = self.engine.bitrate > 0 ? self.engine.bitrate / 8 : nil
                 if var throttle = self.throttle, !self.paused {
-                    throttle.update(ahead: max(0, self.engine.bufferedPosition - self.position), waiting: self.buffering)
+                    throttle.update(ahead: max(0, self.engine.bufferedPosition - self.position), waiting: self.buffering,
+                                    videoLag: self.engine.boostVideoLag)
                     self.throttle = throttle; self.applyBoost()
                 }
                 self.remoteSkip.tick(settings: self.skipSettings, duration: self.duration, chapters: self.engine.chapters,

@@ -76,7 +76,13 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     public func push(_ value: Item, generation: UInt64? = nil, accepting: (() -> Bool)? = nil) {
         condition.lock()
         defer { condition.unlock() }
-        guard !destroyed, generation == nil || generation == _generation,
+        let entryGeneration = generation ?? _generation
+        // Native decoder completions can overlap. A writer woken by a seek or
+        // another callback must acquire an actual free slot before touching it.
+        while !expanding, !destroyed, entryGeneration == _generation, _count >= maxCount {
+            condition.wait()
+        }
+        guard !destroyed, entryGeneration == _generation,
               accepting?() != false else { return }
         if _buffer[Int(tailIndex & mask)] != nil {
             assertionFailure("value is not nil of headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
@@ -105,7 +111,11 @@ public class CircularBuffer<Item: ObjectQueueItem> {
                 // No more room left for another append so grow the buffer now.
                 _doubleCapacity()
             } else {
-                condition.wait()
+                // Keep the existing producer backpressure after filling the
+                // ring, but recheck the predicate after every control wake.
+                while !destroyed, entryGeneration == _generation, _count >= maxCount {
+                    condition.wait()
+                }
             }
         } else {
             // 只有数据了。就signal。因为有可能这是最后的数据了。
@@ -145,9 +155,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
             _buffer[index] = nil
             queuedBytes -= max(0, sizeOf(item))
             queuedDuration -= measuredDuration(item)
-            if _count == maxCount >> 1 {
-                condition.signal()
-            }
+            condition.broadcast()
             return item
         }
     }
@@ -209,7 +217,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
 
     public func search(where predicate: (Item) -> Bool) -> [Item] {
         condition.lock()
-        defer { condition.unlock() }
+        defer { condition.broadcast(); condition.unlock() }
         var i = headIndex
         var result = [Item]()
         while i < tailIndex {
