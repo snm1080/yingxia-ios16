@@ -195,16 +195,31 @@ import Foundation
             defer { self.pulling = false }
             do {
                 var cursor = self.cursor(for: base)
-                for _ in 0..<20 {
+                var pages = 0, upserts = 0, deletions = 0
+                // Auto-page through any backlog (100 records a page) until
+                // an empty page or a nextSince that stops advancing; the
+                // 50-page cap only guards against a misbehaving server.
+                // The cursor is saved per applied page, so a mid-loop
+                // failure keeps the pages already merged and never
+                // advances past unapplied records.
+                for _ in 0..<50 {
                     let page = try await self.fetch(base: base, since: cursor)
+                    pages += 1
+                    upserts += page.upserts.count
+                    deletions += page.deletions.count
                     self.apply(page, history: history, scope: scope, origin: origin)
-                    let next = page.nextSince ?? cursor
-                    if next == cursor { break }
+                    if page.upserts.isEmpty && page.deletions.isEmpty {
+                        if let next = page.nextSince, !next.isEmpty, next != cursor {
+                            self.saveCursor(next, for: base)
+                        }
+                        break
+                    }
+                    guard let next = page.nextSince, !next.isEmpty, next != cursor else { break }
                     cursor = next
                     self.saveCursor(cursor, for: base)
-                    if page.upserts.isEmpty && page.deletions.isEmpty { break }
                 }
-                self.lastPullMessage = nil
+                self.lastPullMessage = upserts + deletions > 0
+                    ? "已同步 \(upserts) 条记录、\(deletions) 条删除（\(pages) 页）" : nil
             } catch {
                 self.lastPullMessage = error.localizedDescription
             }
