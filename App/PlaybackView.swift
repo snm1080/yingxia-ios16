@@ -671,13 +671,14 @@ import IOKit.pwr_mgt
             let outcome = await descriptor?.suppliedOutcome()
             var supplied = outcome?.comments
             if supplied == nil { supplied = await DanmakuSource.comments(for: channel.url) }
+            let feedPort = await descriptor?.resolvedLoopbackPort()
             if self.generation == activeGeneration {
                 if let comments = supplied {
                     self.sourceDanmaku = comments
-                    self.mediaEnhancements.sourceLoaded(count: comments.count)
+                    self.mediaEnhancements.sourceLoaded(count: comments.count, port: feedPort)
                 } else if let outcome, descriptor?.feed != nil {
-                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
-                    else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true, port: feedPort) }
+                    else { self.mediaEnhancements.sourceUnavailable(empty: false, port: feedPort) }
                 }
             }
         }
@@ -1535,13 +1536,14 @@ extension PlaybackSession {
                 let outcome = await descriptor?.suppliedOutcome()
                 var supplied = outcome?.comments
                 if supplied == nil { supplied = await DanmakuSource.comments(for: channel.url) }
+                let feedPort = await descriptor?.resolvedLoopbackPort()
                 guard let self, self.generation == activeGeneration else { return }
                 if let comments = supplied {
                     self.sourceDanmaku = comments
-                    self.mediaEnhancements.sourceLoaded(count: comments.count)
+                    self.mediaEnhancements.sourceLoaded(count: comments.count, port: feedPort)
                 } else if let outcome, descriptor?.feed != nil {
-                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
-                    else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+                    if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true, port: feedPort) }
+                    else { self.mediaEnhancements.sourceUnavailable(empty: false, port: feedPort) }
                 }
             }
         }

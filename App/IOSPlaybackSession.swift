@@ -522,15 +522,16 @@ import TVCore
             guard !Task.isCancelled, let self,
                   self.sourceDanmakuGeneration == active, !self.catalogDanmaku.selection.hasExplicitChoice,
                   LocalDanmakuPreferences.enabled(), LocalDanmakuPreferences.builtinEnabled() else { return }
+            let feedPort = await descriptor?.resolvedLoopbackPort()
             if let comments = loaded {
                 self.sourceDanmaku = comments; self.sourceDanmakuLoaded = true
-                self.mediaEnhancements.sourceLoaded(count: comments.count)
+                self.mediaEnhancements.sourceLoaded(count: comments.count, port: feedPort)
             } else if let outcome, descriptor?.feed != nil {
                 // The source named a feed and it delivered none: say so in
                 // the panel, empty and failed kept apart, instead of the
                 // silent nothing this used to leave behind.
-                if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true) }
-                else { self.mediaEnhancements.sourceUnavailable(empty: false) }
+                if case .empty = outcome { self.mediaEnhancements.sourceUnavailable(empty: true, port: feedPort) }
+                else { self.mediaEnhancements.sourceUnavailable(empty: false, port: feedPort) }
             }
         }
         sourceDanmakuLoading = task

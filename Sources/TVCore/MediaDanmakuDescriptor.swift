@@ -67,6 +67,18 @@ public extension MediaDanmakuDescriptor {
 
     /// The same fetch as `suppliedComments()`, with the empty and failed
     /// endings kept apart for display.
+    /// The loopback port the feed resolves to right now, when the feed is
+    /// served by the bundle's own worker. Shown in the danmaku source
+    /// line so the worker's other routes (e.g. dou's
+    /// /spider/hongguo/3/identity) can be opened in a browser; nil for
+    /// remote feeds, which have no local port worth naming.
+    func resolvedLoopbackPort() async -> Int? {
+        guard let feed else { return nil }
+        let target = await WorkerAddress.resolve(feed, http: HTTPClient())
+        guard let url = URL(string: target), WorkerAddress.isLoopbackWorker(url) else { return nil }
+        return url.port
+    }
+
     func suppliedOutcome(session: URLSession = .shared) async -> SuppliedDanmakuOutcome {
         guard let feed else { return .failed }
         // Build 71: within a session the same feed is fetched once. The
