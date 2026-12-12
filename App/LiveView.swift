@@ -231,7 +231,11 @@ struct ChannelListView: View {
         guard !loading else { return }
         loading = true; error = nil
         defer { loading = false; if !Task.isCancelled { loaded = true } }
-        do { channels = try await HTTPClient().channels(source); if let group, !groups.contains(group) { self.group = nil } }
+        do {
+            channels = try await HTTPClient().channels(source)
+            store.liveListing = (source, channels)
+            if let group, !groups.contains(group) { self.group = nil }
+        }
         catch is CancellationError { }
         catch {
             guard !Task.isCancelled else { return }

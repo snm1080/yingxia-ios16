@@ -124,6 +124,11 @@ import TVCore
     var importError: String?
     var notice: String?
     var localReading: LocalReadingSession?
+    /// The most recent live listing the viewer browsed, kept so the player's
+    /// left-tap channel panel can switch within the same source without a
+    /// refetch. A channel carries no reference back to its source, so the
+    /// listing that named it is the panel's data.
+    var liveListing: (source: LiveSource, channels: [Channel])?
     var playing: Channel? {
         // An episode of a listening source (audiobooks, radio, songs) plays in the music player instead (#289).
         didSet {

@@ -105,6 +105,13 @@ struct MobilePlayerView: View {
     @State private var locked = false
     @State private var showsLock = false
     @State private var lockTask: Task<Void, Never>?
+    /// Live channel switcher (WebHTV style): a left-side tap opens the group +
+    /// channel panel from the left edge. Live only; VOD taps are unchanged.
+    @State private var showsChannelPanel = false
+    @State private var channelPanelGroup: String?
+    @State private var channelPanelChannels: [Channel] = []
+    @State private var channelPanelLoading = false
+    @State private var channelPanelHideTask: Task<Void, Never>?
 
     var body: some View {
         WithPerceptionTracking {
@@ -120,13 +127,14 @@ struct MobilePlayerView: View {
                     playbackInteractionOverlay
                     playbackInformationOverlay
                     playbackOSDOverlay
-                    controls.opacity(chromeVisible && !locked ? 1 : 0)
-                        .allowsHitTesting(chromeVisible && !locked)
+                    controls.opacity(chromeVisible && !locked && !showsChannelPanel ? 1 : 0)
+                        .allowsHitTesting(chromeVisible && !locked && !showsChannelPanel)
                     playbackNotices
                     danmakuMatchBanner
                     localPopup
-                        .opacity(chromeVisible && !locked ? 1 : 0)
-                        .allowsHitTesting(chromeVisible && !locked && localPanel != nil)
+                        .opacity(chromeVisible && !locked && !showsChannelPanel ? 1 : 0)
+                        .allowsHitTesting(chromeVisible && !locked && !showsChannelPanel && localPanel != nil)
+                    liveChannelPanel
                     if !inline { lockButton }
                 }
                 // The screen proposes the viewport. A previous landscape control width must
@@ -447,7 +455,10 @@ struct MobilePlayerView: View {
                 hold(panel != nil)
                 if panel == nil { keyboardTop = nil }
             }
-            .appOnChange(of: channel.id) { if localPanel != .episodes { localPanel = nil } }
+            .appOnChange(of: channel.id) {
+                if localPanel != .episodes { localPanel = nil }
+                if showsChannelPanel { closeChannelPanel() }
+            }
             .appOnChange(of: session.mediaEnhancements.sessionID) { _, _ in
                 danmakuImportID = UUID()
                 danmakuImportWork?.cancel(); importingDanmaku = false; importsPlayerFile = false
@@ -519,6 +530,20 @@ struct MobilePlayerView: View {
             if showsLock { withAnimation(.easeOut(duration: 0.2)) { showsLock = false } } else { flashLock() }
             return
         }
+        // Live channel panel: a tap anywhere on the picture closes it; a
+        // left-side tap opens it. The tap is a single touch with no travel,
+        // so it never competes with the left-third brightness slide, and the
+        // 48pt edge band stays the back swipe's. Center/right taps keep
+        // toggling the controls, and VOD never reaches this branch.
+        if showsChannelPanel {
+            closeChannelPanel()
+            return
+        }
+        if session.isLive, !inline, playingOn == nil, !pip.active,
+           width > 0, x >= 48, x < width / 3 {
+            openChannelPanel()
+            return
+        }
         let zone = PictureTaps.zone(x: x, width: width, seekable: seekable && showsTransport && playingOn == nil && !pip.active)
         switch taps.tap(at: ProcessInfo.processInfo.systemUptime, in: zone) {
         case .toggleControls:
@@ -545,6 +570,98 @@ struct MobilePlayerView: View {
     /// A gesture's label has the picture to itself: the controls make way, unless loading or a failure keeps them up.
     private func hideChrome() {
         if chromeVisible && showsTransport { toggleChrome() }
+    }
+
+    // MARK: Live channel panel
+
+    private var liveFavorites: [Channel] {
+        store.favorites.items(.live).compactMap { item in
+            if case .live(let channel) = item { return channel }
+            return nil
+        }
+    }
+
+    private var liveChannelPanel: some View {
+        GeometryReader { geometry in
+            WithPerceptionTracking {
+                if showsChannelPanel {
+                    let panelWidth = min(460, max(300, geometry.size.width * 0.92))
+                    HStack(spacing: 0) {
+                        LiveChannelPanel(channels: channelPanelChannels, favorites: liveFavorites,
+                                         current: channel, loading: channelPanelLoading,
+                                         selectedGroup: $channelPanelGroup,
+                                         pick: pickChannel, activity: pokeChannelPanel)
+                            .frame(width: panelWidth)
+                            .frame(maxHeight: .infinity)
+                            .padding(.vertical, 12)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: showsChannelPanel)
+        .zIndex(21)
+    }
+
+    private func openChannelPanel() {
+        clearLabels()
+        channelPanelGroup = channel.group
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showsChannelPanel = true }
+        pokeChannelPanel()
+        loadChannelPanel()
+    }
+
+    private func closeChannelPanel() {
+        channelPanelHideTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showsChannelPanel = false }
+    }
+
+    /// The panel auto-hides like the controls; using it keeps it up.
+    private func pokeChannelPanel() {
+        channelPanelHideTask?.cancel()
+        channelPanelHideTask = Task {
+            try? await Task.sleep(for: .seconds(10))
+            if !Task.isCancelled { closeChannelPanel() }
+        }
+    }
+
+    private func pickChannel(_ picked: Channel) {
+        closeChannelPanel()
+        guard !LiveChannelPanel.isCurrent(picked, channel) else { return }
+        store.playing = picked
+    }
+
+    /// The listing the viewer browsed is the panel's data when it names the
+    /// current channel; otherwise the bundle registry behind the channel
+    /// refetches its source. Favorites show either way.
+    private func loadChannelPanel() {
+        if let listing = store.liveListing,
+           listing.channels.contains(where: { LiveChannelPanel.isCurrent($0, channel) }) {
+            channelPanelChannels = listing.channels
+            channelPanelLoading = false
+            return
+        }
+        guard let source = LiveBundleSources.entry(for: channel)?.source else {
+            channelPanelChannels = []
+            channelPanelLoading = false
+            // No listing to switch within: land on 收藏 when there is one.
+            if !liveFavorites.isEmpty { channelPanelGroup = nil }
+            return
+        }
+        channelPanelLoading = true
+        let current = channel
+        Task {
+            let listed = try? await HTTPClient().channels(source)
+            guard channel.id == current.id else { return }
+            channelPanelLoading = false
+            if let listed {
+                channelPanelChannels = listed
+                store.liveListing = (source, listed)
+            }
+        }
     }
 
     /// The controls a tap brings up replace the labels a skip or a slide leaves for a moment.
