@@ -189,10 +189,14 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     private func describeSource(_ line: String) {
         if sourceLine != line { sourceLine = line }
     }
-    func sourceLoaded(count: Int) {
+    func sourceLoaded(count: Int, port: Int? = nil) {
         guard !catalog.selection.hasExplicitChoice else { return }
         if count > 0 { sourceDelivered = true }
-        describeSource(count > 0 ? "弹幕来源：自带 · \(count) 条" : "弹幕来源：自带（本集无弹幕）")
+        // The worker port rides along on the native line: it is the only
+        // place the bundle's loopback address is visible, and routes
+        // like dou's /spider/hongguo/3/identity need it typed by hand.
+        let portSuffix = port.map { " · 端口 \($0)" } ?? ""
+        describeSource((count > 0 ? "弹幕来源：自带 · \(count) 条" : "弹幕来源：自带（本集无弹幕）") + portSuffix)
         setStatus(count > 0 ? "已加载订阅弹幕 · \(count) 条" : "订阅没有返回弹幕",
                   kind: count > 0 ? .success : .information, onScreen: false)
         announceContextMatch(count: count)
@@ -200,9 +204,10 @@ func danmakuIsSuperseded(_ error: Error) -> Bool {
     /// The playing source's own feed answered with nothing, or the fetch
     /// failed outright. Named only while no other track is on screen -
     /// a later automatic match overwrites the line with its own source.
-    func sourceUnavailable(empty: Bool) {
+    func sourceUnavailable(empty: Bool, port: Int? = nil) {
         guard !catalog.selection.hasExplicitChoice, !sourceDelivered, comments.isEmpty else { return }
-        describeSource(empty ? "弹幕来源：自带（本集无弹幕）" : "弹幕来源：自带（加载失败）")
+        let portSuffix = port.map { " · 端口 \($0)" } ?? ""
+        describeSource((empty ? "弹幕来源：自带（本集无弹幕）" : "弹幕来源：自带（加载失败）") + portSuffix)
     }
     var serviceParams: [String: JSONValue] {
         ["sessionId": .string(sessionID), "mediaVersion": .number(0), "timelineVersion": .number(Double(timelineVersion))]
