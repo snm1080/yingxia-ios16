@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 import Perception
 import TVCore
 
@@ -20,6 +21,9 @@ struct LiveChannelPanel: View {
     @Binding var selectedGroup: String?
     let pick: (Channel) -> Void
     let activity: () -> Void
+    /// Widest the panel may be (screen-derived cap from the player). The
+    /// panel sizes to its content below this, WebHTV-style.
+    var maxWidth: CGFloat = 460
 
     private var groups: [String] {
         var seen: [String] = []
@@ -31,6 +35,34 @@ struct LiveChannelPanel: View {
         if let selectedGroup { return channels.filter { $0.group == selectedGroup } }
         return favorites
     }
+
+    // MARK: Adaptive widths (WebHTV sizes the panel to its content)
+
+    private static func textWidth(_ text: String, size: CGFloat, weight: UIFont.Weight) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)]).width
+    }
+
+    /// Group column fits its longest title （港澳台-电影剧集 must not truncate):
+    /// title + button inner padding + column padding, clamped.
+    private var groupColumnWidth: CGFloat {
+        var titles = groups.map { $0.isEmpty ? "未分组" : $0 }
+        if !favorites.isEmpty { titles.append("收藏") }
+        let longest = titles.map { Self.textWidth($0, size: 17, weight: .semibold) }.max() ?? 0
+        return min(max(longest + 36, 84), 210)
+    }
+
+    /// Channel column fits 台号 + logo + the longest 台名 (capped, so one
+    /// very long name cannot stretch the whole panel), no excess empty width.
+    private var channelColumnWidth: CGFloat {
+        let longest = (channels + favorites)
+            .map { Self.textWidth($0.name, size: 18, weight: .semibold) }.max() ?? 72
+        // column padding 20 + row padding 24 + 台号 40 + gaps 24 + logo 36
+        // + play indicator allowance 20
+        return 164 + min(longest, 150)
+    }
+
+    /// Content-sized panel width before the player's screen cap.
+    var idealWidth: CGFloat { groupColumnWidth + 1 + channelColumnWidth }
 
     static func isCurrent(_ channel: Channel, _ current: Channel) -> Bool {
         channel.id == current.id
@@ -47,10 +79,15 @@ struct LiveChannelPanel: View {
 
     var body: some View {
         WithPerceptionTracking {
+            // Under the screen cap the panel is exactly content-wide; when
+            // capped (narrow portrait), the group column keeps its fit and
+            // the channel column takes what remains.
+            let groupWidth = min(groupColumnWidth, maxWidth * 0.5)
+            let channelWidth = min(channelColumnWidth, maxWidth - groupWidth - 1)
             HStack(spacing: 0) {
-                groupColumn
+                groupColumn.frame(width: groupWidth)
                 Divider().opacity(0.35)
-                channelColumn
+                channelColumn.frame(width: channelWidth)
             }
             .foregroundStyle(.white.opacity(0.96))
             .localPlayerGlassSurface(cornerRadius: 22)
@@ -78,7 +115,7 @@ struct LiveChannelPanel: View {
                     }
                 }
             }.padding(10)
-        }.frame(width: 96)
+        }
     }
 
     private func groupButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {

@@ -585,13 +585,16 @@ struct MobilePlayerView: View {
         GeometryReader { geometry in
             WithPerceptionTracking {
                 if showsChannelPanel {
-                    let panelWidth = min(460, max(300, geometry.size.width * 0.92))
+                    // Content-sized like WebHTV, capped by the screen.
+                    let cap = min(460, geometry.size.width * 0.92)
+                    let panel = LiveChannelPanel(channels: channelPanelChannels, favorites: liveFavorites,
+                                                 current: channel, loading: channelPanelLoading,
+                                                 selectedGroup: $channelPanelGroup,
+                                                 pick: pickChannel, activity: pokeChannelPanel,
+                                                 maxWidth: cap)
                     HStack(spacing: 0) {
-                        LiveChannelPanel(channels: channelPanelChannels, favorites: liveFavorites,
-                                         current: channel, loading: channelPanelLoading,
-                                         selectedGroup: $channelPanelGroup,
-                                         pick: pickChannel, activity: pokeChannelPanel)
-                            .frame(width: panelWidth)
+                        panel
+                            .frame(width: min(panel.idealWidth, cap))
                             .frame(maxHeight: .infinity)
                             .padding(.vertical, 12)
                         Spacer(minLength: 0)
