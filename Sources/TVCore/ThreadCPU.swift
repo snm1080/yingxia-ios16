@@ -14,10 +14,15 @@ import Darwin
 public enum ThreadCPU {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var previous: (main: Double, node: Double, total: Double)?
+    /// Captured from the first consumeWindow() call on the main thread
+    /// (the sampler runs on the main actor); pthread_main_thread_np is
+    /// not exposed to Swift.
+    nonisolated(unsafe) private static var mainPthread: pthread_t?
 
     /// "mainCpuMs nodeCpuMs totalCpuMs" deltas since the last call
     /// (zeros on the first call, which only sets the baseline).
     public static func consumeWindow() -> String {
+        if Thread.isMainThread { lock.withLock { if mainPthread == nil { mainPthread = pthread_self() } } }
         let now = snapshot()
         return lock.withLock {
             defer { previous = now }
@@ -56,7 +61,7 @@ public enum ThreadCPU {
                 + (Double(info.user_time.microseconds) + Double(info.system_time.microseconds)) / 1000
             total += cpuMs
             guard let pthread = pthread_from_mach_thread_np(thread) else { continue }
-            if pthread_equal(pthread, pthread_main_thread_np()) != 0 {
+            if let mainPthread = lock.withLock({ mainPthread }), pthread_equal(pthread, mainPthread) != 0 {
                 main += cpuMs
             } else {
                 var name = [CChar](repeating: 0, count: 64)
