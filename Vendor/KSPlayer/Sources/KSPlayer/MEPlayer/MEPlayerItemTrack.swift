@@ -58,6 +58,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     let description: String
     weak var delegate: CodecCapacityDelegate?
     var packetCapacityChanged: (() -> Void)?
+    /// Build 92 diagnostic: PTS of each decoded video frame, reported
+    /// before the (possibly blocking) queue push.
+    var onVideoFrameDecoded: ((TimeInterval) -> Void)?
     let mediaType: AVFoundation.AVMediaType
     let outputRenderQueue: CircularBuffer<Frame>
     var isLoopModel = false
@@ -180,6 +183,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                     return
                 }
                 if let frame = frame as? Frame {
+                    if self.mediaType == .video { self.onVideoFrameDecoded?(frame.seconds) }
                     let timestamp = frame.timestamp + frame.duration
                     let endTime = frame.timebase.cmtime(for: timestamp).seconds
                     self.outputRenderQueue.push(frame, generation: generation) {

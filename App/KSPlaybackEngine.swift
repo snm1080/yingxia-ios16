@@ -212,10 +212,27 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     /// differenced by the session's 10-second summary. Nil before an input
     /// opens; a reopened input starts its counters from zero again.
     var frameCounters: (rendered: UInt64, droppedFrames: UInt32, droppedPackets: UInt32,
-                        displayFPS: Double, syncDiff: Double)? {
+                        displayFPS: Double, syncDiff: Double,
+                        droppedCatchUp: UInt32, droppedTimeline: UInt32,
+                        droppedFlush: UInt32, droppedOther: UInt32,
+                        catchUpDiff40: UInt32, catchUpDiff60: UInt32, catchUpDiff100: UInt32,
+                        ticks: UInt32, ticksLate25: UInt32, tickMaxMs: Double,
+                        decoded: UInt32, lateArrival40: UInt32,
+                        lateArrival60: UInt32, lateArrival100: UInt32)? {
         guard let info = core?.dynamicInfo else { return nil }
+        // Tick max is a per-window value: consume and reset it here, the
+        // one reader that runs on the summary cadence.
+        let tickMaxMs = info.displayTickMaxIntervalMs
+        info.displayTickMaxIntervalMs = 0
         return (info.displayedVideoFrameCount, info.droppedVideoFrameCount,
-                info.droppedVideoPacketCount, info.displayFPS, info.audioVideoSyncDiff)
+                info.droppedVideoPacketCount, info.displayFPS, info.audioVideoSyncDiff,
+                info.droppedCatchUpFrameCount, info.droppedTimelineFrameCount,
+                info.droppedFlushFrameCount, info.droppedOtherFrameCount,
+                info.catchUpDiff40To60Count, info.catchUpDiff60To100Count,
+                info.catchUpDiffOver100Count,
+                info.displayTickCount, info.displayTickLate25Count, tickMaxMs,
+                info.decodedVideoFrameCount, info.lateArrival40To60Count,
+                info.lateArrival60To100Count, info.lateArrivalOver100Count)
     }
     /// Direct picture time avoids a prefilling audio queue advancing danmaku ahead of the frame.
     var displayPosition: Double {

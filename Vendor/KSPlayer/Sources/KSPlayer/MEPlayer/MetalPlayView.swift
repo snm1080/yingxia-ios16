@@ -68,6 +68,8 @@ public final class MetalPlayView: UIView, VideoOutput {
         didSet { if playbackRate != oldValue { updateDisplayCadence() } }
     }
     private var displayCadence: VideoDisplayCadence?
+    /// Build 92 diagnostic: previous display-link tick time.
+    private var lastTickTime: CFTimeInterval?
     private var pendingFrame: VideoVTBFrame?
     private var pendingForcedPicture = false
     private var forcedPictureAccepted = false
@@ -119,6 +121,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func play() {
+        lastTickTime = nil
         outputPlaying = true
         cancelForcedPictureRetry()
         metalView.invalidateDrawable()
@@ -129,6 +132,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func pause() {
+        lastTickTime = nil
         outputPlaying = false
         nativeEnhancement.invalidate()
         updatePictureInPictureTimer()
@@ -274,6 +278,12 @@ extension MetalPlayView {
 
     @objc private func renderFrame() {
         guard pictureInPictureTimer == nil else { return }
+        // Build 92: tick interval distribution separates a late render
+        // tick from a late-arriving frame. Pauses reset the baseline in
+        // play()/pause() so idle gaps never count as late ticks.
+        let now = CACurrentMediaTime()
+        if let lastTickTime { renderSource?.recordDisplayTick(interval: now - lastTickTime) }
+        lastTickTime = now
         draw(force: false)
     }
 

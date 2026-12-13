@@ -34,6 +34,9 @@ public protocol OutputRenderSourceDelegate: AnyObject {
     func setAudio(time: CMTime, position: Int64)
     func setVideo(time: CMTime, position: Int64)
     func didDiscardLateVideoFrame()
+    /// Build 92 diagnostic: one display-link tick interval, so render-side
+    /// lateness can be told apart from frame-delivery lateness.
+    func recordDisplayTick(interval: TimeInterval)
     func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot?
 }
 
@@ -45,6 +48,7 @@ public struct KSVideoEnhancementSnapshot {
 
 public extension OutputRenderSourceDelegate {
     func didDiscardLateVideoFrame() {}
+    func recordDisplayTick(interval: TimeInterval) {}
     func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot? { nil }
 }
 

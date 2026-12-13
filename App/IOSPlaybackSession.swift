@@ -85,7 +85,7 @@ import TVCore
     private static let reresolveBackoffDelays: [Double] = [5, 10, 20]
     /// Build 91 frame-drop diagnosis: last cumulative core counters the
     /// 10-second summary differenced against, per sampler generation.
-    @PerceptionIgnored private var lastFrameCounters: (rendered: UInt64, droppedFrames: UInt32, droppedPackets: UInt32)?
+    @PerceptionIgnored private var lastFrameCounters: (rendered: UInt64, cumulative: [UInt32])?
     /// Whether the playing channel is armed for the automatic live
     /// re-resolve, and whether this playback already spent it. Builds
     /// 62/63 armed it from the `LiveBundleSources` registry — a
@@ -765,14 +765,24 @@ import TVCore
     /// reads as a fresh baseline rather than a negative window.
     private func logFrameSummary() {
         guard let counters = engine.frameCounters else { lastFrameCounters = nil; return }
+        // Build 92 split: every cumulative counter differenced the same
+        // way; tickMaxMs is already a per-window value.
+        let cumulative: [UInt32] = [counters.droppedFrames, counters.droppedPackets,
+            counters.droppedCatchUp, counters.droppedTimeline, counters.droppedFlush,
+            counters.droppedOther, counters.catchUpDiff40, counters.catchUpDiff60,
+            counters.catchUpDiff100, counters.ticks, counters.ticksLate25,
+            counters.decoded, counters.lateArrival40, counters.lateArrival60,
+            counters.lateArrival100]
         let previous = lastFrameCounters
-        lastFrameCounters = (counters.rendered, counters.droppedFrames, counters.droppedPackets)
-        guard let previous, counters.rendered >= previous.rendered else { return }
+        lastFrameCounters = (counters.rendered, cumulative)
+        guard let previous, counters.rendered >= previous.rendered,
+              previous.cumulative.count == cumulative.count else { return }
+        let d = zip(cumulative, previous.cumulative).map { $0 &- $1 }
         let size = engine.presentationSize
         let comments = danmaku
         let window = comments.filter { $0.time >= position - 8 && $0.time <= position }.count
         Diagnostics.shared.record(.info, "player.frames",
-            "rendered=\(counters.rendered - previous.rendered) dropped=\(counters.droppedFrames &- previous.droppedFrames) droppedPackets=\(counters.droppedPackets &- previous.droppedPackets) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
     }
     /// Build 91: what the session was doing when the main-thread watchdog
     /// caught a stall, so watchdog lines can be told apart by phase.

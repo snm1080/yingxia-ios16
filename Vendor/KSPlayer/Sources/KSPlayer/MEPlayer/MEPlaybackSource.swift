@@ -93,6 +93,23 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         combinedInfo.audioVideoSyncDiff = source.audioVideoSyncDiff
         combinedInfo.droppedVideoFrameCount = source.droppedVideoFrameCount
         combinedInfo.droppedVideoPacketCount = source.droppedVideoPacketCount
+        combinedInfo.displayedVideoFrameCount = source.displayedVideoFrameCount
+        combinedInfo.droppedCatchUpFrameCount = source.droppedCatchUpFrameCount
+        combinedInfo.droppedTimelineFrameCount = source.droppedTimelineFrameCount
+        combinedInfo.droppedFlushFrameCount = source.droppedFlushFrameCount
+        combinedInfo.droppedOtherFrameCount = source.droppedOtherFrameCount
+        combinedInfo.catchUpDiff40To60Count = source.catchUpDiff40To60Count
+        combinedInfo.catchUpDiff60To100Count = source.catchUpDiff60To100Count
+        combinedInfo.catchUpDiffOver100Count = source.catchUpDiffOver100Count
+        combinedInfo.displayTickCount = source.displayTickCount
+        combinedInfo.displayTickLate25Count = source.displayTickLate25Count
+        // Window max is consumed by the summary reader; hand it over once.
+        combinedInfo.displayTickMaxIntervalMs = source.displayTickMaxIntervalMs
+        source.displayTickMaxIntervalMs = 0
+        combinedInfo.decodedVideoFrameCount = source.decodedVideoFrameCount
+        combinedInfo.lateArrival40To60Count = source.lateArrival40To60Count
+        combinedInfo.lateArrival60To100Count = source.lateArrival60To100Count
+        combinedInfo.lateArrivalOver100Count = source.lateArrivalOver100Count
         return combinedInfo
     }
 
@@ -183,6 +200,7 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         return primary.videoEnhancementSnapshot()
     }
     func didDiscardLateVideoFrame() { primary.didDiscardLateVideoFrame() }
+    func recordDisplayTick(interval: TimeInterval) { primary.recordDisplayTick(interval: interval) }
     func setVideo(time: CMTime, position: Int64) { primary.setVideo(time: time, position: position) }
     func getAudioOutputRender() -> AudioFrame? {
         guard !lock.withLock({ closed || failed }) else { return nil }

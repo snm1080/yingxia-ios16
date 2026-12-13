@@ -53,6 +53,29 @@ public class DynamicInfo: ObservableObject {
     /// Cumulative frames handed to the display since this input opened
     /// (build 91 diagnostic; `displayFPS` alone cannot be differenced).
     public var displayedVideoFrameCount = UInt64(0)
+    // Build 92 frame-drop source split (diagnostic counters only; the
+    // three drop sub-counts plus `droppedOtherFrameCount` sum to
+    // `droppedVideoFrameCount`). All cumulative per input except
+    // `displayTickMaxIntervalMs`, which the 10 s summary consumes/resets.
+    public var droppedCatchUpFrameCount = UInt32(0)
+    public var droppedTimelineFrameCount = UInt32(0)
+    public var droppedFlushFrameCount = UInt32(0)
+    public var droppedOtherFrameCount = UInt32(0)
+    /// Catch-up discards bucketed by classification diff (next PTS − clock).
+    public var catchUpDiff40To60Count = UInt32(0)
+    public var catchUpDiff60To100Count = UInt32(0)
+    public var catchUpDiffOver100Count = UInt32(0)
+    /// Display-link ticks and ticks whose interval exceeded 25 ms.
+    public var displayTickCount = UInt32(0)
+    public var displayTickLate25Count = UInt32(0)
+    public var displayTickMaxIntervalMs = 0.0
+    /// Decoded video frames whose PTS was already >40 ms behind the
+    /// audio clock when decoding completed (frame arrived late), bucketed
+    /// by lateness; `decodedVideoFrameCount` is the denominator.
+    public var decodedVideoFrameCount = UInt32(0)
+    public var lateArrival40To60Count = UInt32(0)
+    public var lateArrival60To100Count = UInt32(0)
+    public var lateArrivalOver100Count = UInt32(0)
     init(metadata: @escaping () -> [String: String], bytesRead: @escaping () -> Int64, audioBitrate: @escaping () -> Int, videoBitrate: @escaping () -> Int) {
         metadataBlock = metadata
         bytesReadBlock = bytesRead

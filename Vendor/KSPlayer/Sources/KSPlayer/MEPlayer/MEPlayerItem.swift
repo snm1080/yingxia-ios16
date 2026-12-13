@@ -576,6 +576,7 @@ extension MEPlayerItem {
                 let track = options.syncDecodeVideo ? SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options)
                 track.delegate = self
                 track.packetCapacityChanged = { [weak self] in self?.packetBudget.wake() }
+                track.onVideoFrameDecoded = { [weak self] seconds in self?.recordDecodedVideoFrame(seconds: seconds) }
                 if let asyncVideoTrack = track as? AsyncPlayerItemTrack<VideoVTBFrame>,
                    !options.isLiveStreaming, dolbyPacketPairer == nil, inlineDolbyConverters.isEmpty {
                     asyncVideoTrack.decodeCatchUpClock = { [weak self] in
@@ -1875,7 +1876,44 @@ extension MEPlayerItem: CodecCapacityDelegate {
 }
 
 extension MEPlayerItem: OutputRenderSourceDelegate {
-    public func didDiscardLateVideoFrame() { dynamicInfo.droppedVideoFrameCount &+= 1 }
+    /// Timeline-expired discards from the render view (build 92 split).
+    public func didDiscardLateVideoFrame() {
+        dynamicInfo.droppedVideoFrameCount &+= 1
+        dynamicInfo.droppedTimelineFrameCount &+= 1
+    }
+    public func recordDisplayTick(interval: TimeInterval) {
+        guard interval.isFinite, interval > 0 else { return }
+        dynamicInfo.displayTickCount &+= 1
+        if interval > 0.025 { dynamicInfo.displayTickLate25Count &+= 1 }
+        dynamicInfo.displayTickMaxIntervalMs = max(dynamicInfo.displayTickMaxIntervalMs, interval * 1000)
+    }
+    /// Build 92: a decoded frame whose PTS is already behind the audio
+    /// clock arrived too late to ever be shown on time — delivery-side
+    /// lateness, as opposed to a late display tick.
+    func recordDecodedVideoFrame(seconds: TimeInterval) {
+        guard state == .reading, !isFirst, !isSeek, !options.isLoopPlay, options.loopRange == nil else { return }
+        let clockSeconds: TimeInterval?
+        if let external = externalAudioClock?() {
+            clockSeconds = external.shifted(by: startTime.seconds).getTime()
+        } else if !isAudioStalled {
+            clockSeconds = audioClockLock.withLock {
+                audioClockUpdatesEnabled && lastRenderedAudioTime != nil ? audioClock.getTime() : nil
+            }
+        } else {
+            clockSeconds = nil
+        }
+        guard let clockSeconds else { return }
+        let lateness = clockSeconds - options.videoDelay - seconds
+        guard lateness.isFinite else { return }
+        dynamicInfo.decodedVideoFrameCount &+= 1
+        if lateness > 0.1 {
+            dynamicInfo.lateArrivalOver100Count &+= 1
+        } else if lateness > 0.06 {
+            dynamicInfo.lateArrival60To100Count &+= 1
+        } else if lateness > 0.04 {
+            dynamicInfo.lateArrival40To60Count &+= 1
+        }
+    }
     public func videoEnhancementSnapshot() -> KSVideoEnhancementSnapshot? {
         // Audio remains the master. Silent-video fallback retains its existing
         // presentation clock rather than introducing a second free-running one.
@@ -1965,7 +2003,8 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
                   head.seconds < next.seconds, next.seconds < due else { return false }
             return timeline.hasPresented(in: head.nativePresentationRun, by: rendered.hostTime)
         }) {
-            didDiscardLateVideoFrame()
+            dynamicInfo.droppedVideoFrameCount &+= 1
+            dynamicInfo.droppedOtherFrameCount &+= 1
         }
     }
 
@@ -2018,6 +2057,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
             // Reuse the clock snapshot that classified the stale picture;
             // a future candidate stays in the queue until it becomes due.
             let desiredTime = frame.map { $0.seconds - dynamicInfo.audioVideoSyncDiff }
+            // Build 92: bucket every frame this catch-up discards by the
+            // classification diff that condemned the head frame.
+            let catchUpDiff = dynamicInfo.audioVideoSyncDiff
             if let desiredTime {
                 // A missed display tick can leave several already-decoded
                 // pictures behind audio. Replacing only one cannot recover a
@@ -2033,6 +2075,14 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
                     frame = next
                     dynamicInfo.audioVideoSyncDiff = next.seconds - desiredTime
                     dynamicInfo.droppedVideoFrameCount += 1
+                    dynamicInfo.droppedCatchUpFrameCount &+= 1
+                    if catchUpDiff < -0.1 {
+                        dynamicInfo.catchUpDiffOver100Count &+= 1
+                    } else if catchUpDiff < -0.06 {
+                        dynamicInfo.catchUpDiff60To100Count &+= 1
+                    } else if catchUpDiff < -0.04 {
+                        dynamicInfo.catchUpDiff40To60Count &+= 1
+                    }
                 }
                 if let frame {
                     options.videoClockDidCatchUp(diff: dynamicInfo.audioVideoSyncDiff, fps: Double(frame.fps))
@@ -2042,6 +2092,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
             let count = videoTrack.outputRenderQueue.count
             videoTrack.outputRenderQueue.flush()
             dynamicInfo.droppedVideoFrameCount += UInt32(count)
+            dynamicInfo.droppedFlushFrameCount &+= UInt32(count)
         case .seek:
             videoTrack.outputRenderQueue.flush()
             videoTrack.seekTime = mainClock().time.seconds
