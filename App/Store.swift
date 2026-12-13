@@ -999,7 +999,11 @@ import TVCore
         guard let sync = cloudSync else { return }
         let favorites = favorites, history = playbackHistory, pinned = pinnedSources, hidden = hiddenSources, order = sourceOrder
         sync.register("favorites", current: { favorites.syncValues }, apply: { favorites.adopt($0) })
-        sync.register("history", delay: .seconds(30), current: { Dictionary(history.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) },
+        // Snapshot the entries array on the main actor; building the
+        // id-keyed dictionary (an identity encode per entry) runs on the
+        // channel's background queue (build 95 frame-drop fix).
+        sync.register("history", delay: .seconds(30), snapshot: { history.entries },
+                      current: { Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) },
                       apply: { history.adopt($0.map(\.value)) })
         sync.register("subscriptions", current: { [weak self] in self?.syncedSubscriptions ?? [:] }, apply: { [weak self] in self?.adoptSubscriptions($0) })
         sync.register("pinnedSources", current: { CloudSync.ranks(pinned.savedKeys) }, apply: { pinned.adopt(CloudSync.ordered($0)) })

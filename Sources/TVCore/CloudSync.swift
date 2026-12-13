@@ -74,9 +74,16 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     }
 }
 
+extension CloudSyncRecord: Sendable where Value: Sendable {}
+extension CloudSyncLedger: Sendable where Value: Sendable {}
+
 @MainActor private protocol CloudSyncChannel: AnyObject {
     var delay: Duration { get }
     func flush(_ cloud: any CloudValueStore, now: Date)
+    /// Background-transition flush: computes synchronously (the app is
+    /// leaving the foreground, so no frames are at stake) so the write
+    /// lands before suspension.
+    func flushSynchronously(_ cloud: any CloudValueStore, now: Date)
     /// iCloud's account changed: what this device holds is the other account's, so the next flush takes the
     /// cloud's copy as this account's whole truth instead of merging the two.
     func adoptAccount()
@@ -85,81 +92,168 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
 /// One kind of data (favorites, history, …): what it holds on this device, how to take what other
 /// devices changed, and the ledger that tells the two apart. The ledger is kept in a file, since
 /// tvOS aborts apps whose defaults grow large.
+///
+/// Build 95: the flush computation (building the current dictionary,
+/// decoding/merging the ledger, encoding and writing it back) used to run
+/// synchronously on the main actor. The history channel flushes every
+/// ~30 s during playback, and with hundreds of entries that measured
+/// 100–250 ms of main-thread block — the periodic tick spike behind the
+/// remaining catch-up frame drops. The main actor now only snapshots
+/// value state and applies the result; the ledger lives on a serial
+/// utility queue.
 @MainActor private final class SyncChannel<Value: Codable & Equatable & Sendable>: CloudSyncChannel {
     let key: String
     let file: URL
     let delay: Duration
-    let current: @MainActor () -> [String: Value]
+    /// Captures a value snapshot on the main actor and returns the
+    /// computation that turns it into the current dictionary off-main.
+    let snapshotCurrent: @MainActor () -> @Sendable () -> [String: Value]
     let apply: @MainActor ([CloudSyncItem<Value>]) -> Void
-    var ledger: CloudSyncLedger<Value>
+    /// Owned by `queue` after init.
+    nonisolated(unsafe) var ledger: CloudSyncLedger<Value>
+    private let queue = DispatchQueue(label: "yingxia.cloudsync.channel", qos: .utility)
     /// Set by `adoptAccount()`: the ledger now describes another account's past, so the next flush starts from
     /// the new account's copy.
     var adoptingAccount = false
+    private var sequence: UInt64 = 0
+    private var lastAppliedSequence: UInt64 = 0
 
-    init(key: String, file: URL, delay: Duration, current: @escaping @MainActor () -> [String: Value],
+    init(key: String, file: URL, delay: Duration,
+         snapshotCurrent: @escaping @MainActor () -> @Sendable () -> [String: Value],
          apply: @escaping @MainActor ([CloudSyncItem<Value>]) -> Void) {
-        self.key = key; self.file = file; self.delay = delay; self.current = current; self.apply = apply
+        self.key = key; self.file = file; self.delay = delay
+        self.snapshotCurrent = snapshotCurrent; self.apply = apply
         ledger = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(CloudSyncLedger<Value>.self, from: $0) } ?? CloudSyncLedger()
     }
 
+    private struct Outcome: Sendable {
+        var sequence: UInt64
+        var liveToApply: [CloudSyncItem<Value>]?
+        var pushData: Data?
+        var overLimitBytes: Int?
+        var saveError: String?
+    }
+
     func flush(_ cloud: any CloudValueStore, now: Date) {
+        let (seq, compute, cloudData, adopting) = snapshot(cloud)
+        queue.async { [weak self] in
+            guard let self else { return }
+            let outcome = self.compute(sequence: seq, current: compute, cloudData: cloudData,
+                                       adopting: adopting, now: now)
+            Task { @MainActor [weak self] in self?.finish(outcome, cloud: cloud) }
+        }
+    }
+
+    func flushSynchronously(_ cloud: any CloudValueStore, now: Date) {
+        let (seq, compute, cloudData, adopting) = snapshot(cloud)
+        // Waits out any in-flight async compute on the serial queue; its
+        // outcome carries an older sequence and is dropped in `finish`.
+        let outcome = queue.sync {
+            computeOutcome(sequence: seq, current: compute, cloudData: cloudData,
+                           adopting: adopting, now: now)
+        }
+        finish(outcome, cloud: cloud)
+    }
+
+    private func snapshot(_ cloud: any CloudValueStore)
+        -> (UInt64, @Sendable () -> [String: Value], Data?, Bool) {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { CloudSync.noteMainThreadMs((ProcessInfo.processInfo.systemUptime - started) * 1000) }
+        sequence &+= 1
+        let adopting = adoptingAccount
+        adoptingAccount = false
+        return (sequence, snapshotCurrent(), cloud.data(forKey: key), adopting)
+    }
+
+    /// Runs on `queue`: the whole note/merge/prune/encode/write, off-main.
+    nonisolated private func compute(sequence seq: UInt64,
+                                     current: @Sendable () -> [String: Value],
+                                     cloudData: Data?, adopting: Bool, now: Date) -> Outcome {
+        computeOutcome(sequence: seq, current: current, cloudData: cloudData,
+                       adopting: adopting, now: now)
+    }
+
+    nonisolated private func computeOutcome(sequence seq: UInt64,
+                                            current: @Sendable () -> [String: Value],
+                                            cloudData: Data?, adopting: Bool, now: Date) -> Outcome {
+        var outcome = Outcome(sequence: seq)
         let cutoff = now.addingTimeInterval(-CloudSync.removalLifetime)
-        if adoptingAccount {
-            adoptingAccount = false
-            adopt(cloud, cutoff: cutoff, now: now)
-            return
+        if adopting {
+            adoptOutcome(&outcome, current: current, cloudData: cloudData, cutoff: cutoff, now: now)
+            return outcome
         }
         let noted = ledger.note(current(), now: now)
-        var remote = cloud.data(forKey: key).flatMap { CloudSync.decode(CloudSyncLedger<Value>.self, from: $0) } ?? CloudSyncLedger()
+        var remote = cloudData.flatMap { CloudSync.decode(CloudSyncLedger<Value>.self, from: $0) } ?? CloudSyncLedger()
         remote.prune(before: cutoff)
         let incoming = ledger.merge(remote)
         ledger.prune(before: cutoff)
-        if noted || incoming { save() }
-        if incoming { apply(ledger.live) }
-        guard ledger != remote else { return }
-        push(cloud)
+        if noted || incoming { outcome.saveError = save() }
+        if incoming { outcome.liveToApply = ledger.live }
+        guard ledger != remote else { return outcome }
+        pushOutcome(&outcome)
+        return outcome
     }
 
-    func adoptAccount() { adoptingAccount = true }
-
     /// Another iCloud account: its items are the ones to show, and this device's items for the old account must
-    /// not travel into it.
-    private func adopt(_ cloud: any CloudValueStore, cutoff: Date, now: Date) {
+    /// not travel into it. Runs on `queue`.
+    nonisolated private func adoptOutcome(_ outcome: inout Outcome,
+                                          current: @Sendable () -> [String: Value],
+                                          cloudData: Data?, cutoff: Date, now: Date) {
         // A copy this build cannot read is left alone rather than overwritten with the old account's items.
-        guard let data = cloud.data(forKey: key) else {
+        guard let data = cloudData else {
             // A key the new account has never had starts from what the device holds, so switching to an
             // account that has never synced keeps the subscriptions, favorites and history instead of
             // emptying them.
             ledger = CloudSyncLedger()
             guard ledger.note(current(), now: now) else { return }
-            save()
-            push(cloud)
+            outcome.saveError = save()
+            pushOutcome(&outcome)
             return
         }
         guard var remote = CloudSync.decode(CloudSyncLedger<Value>.self, from: data) else { return }
         remote.prune(before: cutoff)
         ledger = remote
-        save()
-        apply(ledger.live)
+        outcome.saveError = save()
+        outcome.liveToApply = ledger.live
     }
 
-    private func push(_ cloud: any CloudValueStore) {
+    nonisolated private func pushOutcome(_ outcome: inout Outcome) {
         guard let data = CloudSync.encode(ledger) else { return }
         guard data.count <= CloudSync.valueLimit else {
-            Diagnostics.shared.record(.warning, "icloud", "\(key) is \(data.count) bytes, over the \(CloudSync.valueLimit) byte limit; not synced")
+            outcome.overLimitBytes = data.count
             return
         }
-        cloud.set(data, forKey: key)
+        outcome.pushData = data
     }
 
-    private func save() {
+    nonisolated private func save() -> String? {
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(ledger).write(to: file, options: .atomic)
+            return nil
         } catch {
-            Diagnostics.shared.failure("icloud", "save \(key)", error)
+            return "\(error)"
         }
     }
+
+    private func finish(_ outcome: Outcome, cloud: any CloudValueStore) {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { CloudSync.noteMainThreadMs((ProcessInfo.processInfo.systemUptime - started) * 1000) }
+        // A synchronous background flush may have overtaken this outcome;
+        // the ledger on the queue already includes both computations.
+        guard outcome.sequence > lastAppliedSequence else { return }
+        lastAppliedSequence = outcome.sequence
+        if let saveError = outcome.saveError {
+            Diagnostics.shared.record(.error, "icloud", "save \(key) failed: \(saveError)")
+        }
+        if let bytes = outcome.overLimitBytes {
+            Diagnostics.shared.record(.warning, "icloud", "\(key) is \(bytes) bytes, over the \(CloudSync.valueLimit) byte limit; not synced")
+        }
+        if let live = outcome.liveToApply { apply(live) }
+        if let data = outcome.pushData { cloud.set(data, forKey: key) }
+    }
+
+    func adoptAccount() { adoptingAccount = true }
 }
 
 /// Keeps favorites, Continue Watching, subscriptions and source choices the same on every device signed
@@ -204,12 +298,28 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
 
     /// `current` is what this device holds now, by id; `apply` replaces it with the merged result.
     /// `delay` is how long a change waits for the next one before it goes up.
+    /// For small kinds: the dictionary is built on the main actor.
     public func register<Value: Codable & Equatable & Sendable>(_ key: String, delay: Duration = .seconds(3),
                                                                 current: @escaping @MainActor () -> [String: Value],
                                                                 apply: @escaping @MainActor ([CloudSyncItem<Value>]) -> Void) {
+        register(key, delay: delay, snapshot: { current() }, current: { $0 }, apply: apply)
+    }
+
+    /// For kinds whose current dictionary is expensive to build (history:
+    /// hundreds of entries, an identity encode each): `snapshot` captures
+    /// value state on the main actor, `current` builds the dictionary from
+    /// it on the channel's background queue.
+    public func register<Value: Codable & Equatable & Sendable, Snapshot: Sendable>(
+        _ key: String, delay: Duration = .seconds(3),
+        snapshot: @escaping @MainActor () -> Snapshot,
+        current: @escaping @Sendable (Snapshot) -> [String: Value],
+        apply: @escaping @MainActor ([CloudSyncItem<Value>]) -> Void) {
         let cloudKey = "sync." + key
         if channels[cloudKey] == nil { order.append(cloudKey) }
-        channels[cloudKey] = SyncChannel(key: cloudKey, file: directory.appending(path: key + ".json"), delay: delay, current: current, apply: apply)
+        channels[cloudKey] = SyncChannel(key: cloudKey, file: directory.appending(path: key + ".json"),
+                                         delay: delay,
+                                         snapshotCurrent: { let snap = snapshot(); return { current(snap) } },
+                                         apply: apply)
     }
 
     /// Listens for other devices' changes and merges everything once.
@@ -251,10 +361,34 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     }
 
     /// Sends what is waiting now, as the app goes to the background.
+    /// Synchronous: the write must land before suspension, and no frames
+    /// are being rendered on the way out.
     public func flushPending() {
         let keys = Set(pending.keys)
         cancelPending()
-        if !keys.isEmpty { flush(keys) }
+        guard isEnabled, !keys.isEmpty else { return }
+        for key in order where keys.contains(key) {
+            channels[key]?.flushSynchronously(cloud, now: Date())
+        }
+    }
+
+    // MARK: - Main-thread cost instrumentation (build 95)
+
+    nonisolated private static let mainThreadLock = NSLock()
+    nonisolated(unsafe) private static var mainThreadWindowMaxMs = 0.0
+
+    nonisolated static func noteMainThreadMs(_ ms: Double) {
+        mainThreadLock.withLock { mainThreadWindowMaxMs = max(mainThreadWindowMaxMs, ms) }
+    }
+
+    /// Worst single main-actor slice (snapshot or apply) since the last
+    /// consume; the player.frames diagnostic reads it per 10 s window.
+    nonisolated public static func consumeWindowMaxMs() -> String {
+        let value = mainThreadLock.withLock { () -> Double in
+            defer { mainThreadWindowMaxMs = 0 }
+            return mainThreadWindowMaxMs
+        }
+        return String(format: "%.1f", value)
     }
 
     private func cancelPending() {

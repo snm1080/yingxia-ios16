@@ -24,6 +24,15 @@ import Foundation
     private var pulling = false
     /// Last pull outcome for the settings row; nil until the first attempt.
     public private(set) var lastPullMessage: String?
+    /// Build 95: worst single `report` main-actor duration this window,
+    /// read by the player.frames diagnostic. (Build 94 data already
+    /// bounded report inside saveHistoryMaxMs at <1 ms; this isolates it.)
+    private var reportWindowMaxMs = 0.0
+
+    public func consumeReportWindowMaxMs() -> String {
+        defer { reportWindowMaxMs = 0 }
+        return String(format: "%.1f", reportWindowMaxMs)
+    }
 
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
@@ -75,6 +84,11 @@ import Foundation
     /// per 30 s per episode; completion always reports. All sources report —
     /// peers skip site keys they do not know.
     public func report(context: PlaybackHistoryContext, position: Double, duration: Double, completed: Bool) {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer {
+            reportWindowMaxMs = max(reportWindowMaxMs,
+                                    (ProcessInfo.processInfo.systemUptime - started) * 1000)
+        }
         guard isConfigured, context.readingProgress == nil else { return }
         let position = completed && duration > 0 ? duration : position
         guard position >= 1, duration > 0, position.isFinite, duration.isFinite else { return }
