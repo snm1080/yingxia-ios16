@@ -114,6 +114,7 @@ struct MobilePlayerView: View {
     @State private var channelPanelHideTask: Task<Void, Never>?
 
     var body: some View {
+        let _ = SurfaceBodyStats.recordMobile()
         WithPerceptionTracking {
             playbackPresentations
         }

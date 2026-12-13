@@ -111,6 +111,31 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
         return String(format: "%.1f", value)
     }
 
+    // Build 99: per-entry encoded cache. During playback only the head
+    // entry changes every 5 s; re-encoding ~600 entries cost ~64 ms of
+    // utility-queue CPU per drain. The assembled bytes are the same JSON
+    // array JSONEncoder would produce (default date strategy per entry).
+    private var encodedCache: [PlaybackHistoryEntry: Data] = [:]
+    private func encodeIncrementally(_ entries: [PlaybackHistoryEntry]) throws -> Data {
+        if encodedCache.count > entries.count * 2 + 64 { encodedCache.removeAll(keepingCapacity: true) }
+        let encoder = JSONEncoder()
+        var data = Data()
+        data.reserveCapacity(entries.count * 512)
+        data.append(UInt8(ascii: "["))
+        for (index, entry) in entries.enumerated() {
+            if index > 0 { data.append(UInt8(ascii: ",")) }
+            if let cached = encodedCache[entry] {
+                data.append(cached)
+            } else {
+                let encoded = try encoder.encode(entry)
+                encodedCache[entry] = encoded
+                data.append(encoded)
+            }
+        }
+        data.append(UInt8(ascii: "]"))
+        return data
+    }
+
     private func drain() {
         // The coalesce timer and a flush can both dispatch drain; only
         // one runs, the other finds pending already taken.
@@ -147,7 +172,7 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
             updatePriority(save.entries, cache: save.cache)
             let outcome: Result
             do {
-                let data = try JSONEncoder().encode(save.entries)
+                let data = try encodeIncrementally(save.entries)
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: file, options: .atomic)
                 outcome = Result(revision: save.revision, error: nil)

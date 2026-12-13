@@ -4,6 +4,23 @@ import AVFoundation
 import CoreText
 import TVCore
 
+/// Build 99: player-surface body re-evaluation counts per diagnostic
+/// window. mainCpuMs stayed ~1.65 s/10 s after build 98; these counters
+/// show whether SwiftUI body churn is still a material share.
+enum SurfaceBodyStats {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var mobile = 0
+    nonisolated(unsafe) private static var danmaku = 0
+    static func recordMobile() { lock.withLock { mobile += 1 } }
+    static func recordDanmaku() { lock.withLock { danmaku += 1 } }
+    static func consume() -> String {
+        lock.withLock {
+            defer { mobile = 0; danmaku = 0 }
+            return "surfaceBody=\(mobile) danmakuBody=\(danmaku)"
+        }
+    }
+}
+
 /// A single clock adapter for the comment renderer and seekable comment list.
 @MainActor final class DanmakuPlaybackClock {
     struct Snapshot: Sendable {
@@ -93,6 +110,7 @@ struct DanmakuOverlay: View {
     #endif
 
     var body: some View {
+        let _ = SurfaceBodyStats.recordDanmaku()
         WithPerceptionTracking {
             #if os(iOS)
             NativeDanmakuSurface(clock: playbackClock, renderer: engine, comments: comments,

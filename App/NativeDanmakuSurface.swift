@@ -16,6 +16,29 @@ private final class DanmakuPreferenceObservation: @unchecked Sendable {
 /// MacCat's scheduler prepares glyphs ahead of the playhead and lets the
 /// compositor move their textures. UIKit/CoreAnimation provides that same
 /// separation on iOS without rebuilding a SwiftUI Canvas for every frame.
+/// Build 99: present() runs on the main thread every 100 ms; count and
+/// worst duration per diagnostic window so its share of mainCpuMs is
+/// measured, not guessed.
+enum DanmakuPresentStats {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var count = 0
+    nonisolated(unsafe) private static var skipped = 0
+    nonisolated(unsafe) private static var maxMs = 0.0
+    static func record(ms: Double, skipped: Bool) {
+        lock.withLock {
+            count += 1
+            if skipped { self.skipped += 1 }
+            maxMs = max(maxMs, ms)
+        }
+    }
+    static func consume() -> String {
+        lock.withLock {
+            defer { count = 0; skipped = 0; maxMs = 0 }
+            return "danmakuPresent=\(count) danmakuPresentSkip=\(skipped) danmakuPresentMaxMs=\(String(format: "%.1f", maxMs))"
+        }
+    }
+}
+
 struct NativeDanmakuSurface: UIViewRepresentable {
     let clock: DanmakuPlaybackClock
     let renderer: DanmakuEngine
@@ -80,6 +103,7 @@ struct NativeDanmakuSurface: UIViewRepresentable {
     private var layerClock = DanmakuLayerClock()
     private var sceneStopped = true
     private var viewport = CGSize.zero
+    private var lastPresentSignature: [UInt64] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -145,6 +169,7 @@ struct NativeDanmakuSurface: UIViewRepresentable {
             for tile in tiles.values { tile.layer.removeFromSuperlayer() }
             tiles.removeAll(keepingCapacity: true)
             geometry.removeAll(keepingCapacity: true)
+            lastPresentSignature = []
             CATransaction.commit()
         }
         configuration = next; generation &+= 1; needsFrame = true
@@ -180,6 +205,7 @@ struct NativeDanmakuSurface: UIViewRepresentable {
         for tile in tiles.values { tile.layer.removeFromSuperlayer() }
         tiles.removeAll(keepingCapacity: true)
         geometry.removeAll(keepingCapacity: true)
+        lastPresentSignature = []
         CATransaction.commit()
     }
 
@@ -232,6 +258,7 @@ struct NativeDanmakuSurface: UIViewRepresentable {
                 for tile in tiles.values { tile.layer.removeFromSuperlayer() }
                 tiles.removeAll(keepingCapacity: true)
                 geometry.removeAll(keepingCapacity: true)
+                lastPresentSignature = []
                 generation &+= 1
             }
             scene.isHidden = snapshot.seeking
@@ -276,6 +303,29 @@ struct NativeDanmakuSurface: UIViewRepresentable {
     }
 
     private func present(_ sprites: [DanmakuEngine.Sprite], opacity: Double) {
+        let presentStarted = ProcessInfo.processInfo.systemUptime
+        // Build 99: ordinary scrolling sprites are CoreAnimation-driven;
+        // when the visible set, motions and opacity are unchanged since
+        // the last present, the layer tree already shows exactly this.
+        var signature: [UInt64] = []
+        signature.reserveCapacity(sprites.count * 2 + 1)
+        signature.append(opacity.bitPattern)
+        for sprite in sprites {
+            signature.append(sprite.id)
+            if let motion = sprite.motion {
+                signature.append(motion.start.bitPattern ^ motion.duration.bitPattern)
+            } else {
+                signature.append(sprite.frame.origin.x.bitPattern ^ sprite.frame.origin.y.bitPattern)
+            }
+        }
+        if signature == lastPresentSignature {
+            DanmakuPresentStats.record(ms: (ProcessInfo.processInfo.systemUptime - presentStarted) * 1000, skipped: true)
+            return
+        }
+        lastPresentSignature = signature
+        defer {
+            DanmakuPresentStats.record(ms: (ProcessInfo.processInfo.systemUptime - presentStarted) * 1000, skipped: false)
+        }
         hasAdvanced = sprites.contains { $0.motion == nil }
         let current = Set(sprites.map(\.id))
         CATransaction.begin(); CATransaction.setDisableActions(true)

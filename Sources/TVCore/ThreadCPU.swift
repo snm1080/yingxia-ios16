@@ -11,7 +11,7 @@ import Darwin
 /// busiest non-main thread by name so contention has an owner.
 public enum ThreadCPU {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var previous: (main: Double, total: Double, byName: [String: Double])?
+    nonisolated(unsafe) private static var previous: (main: Double, total: Double, byThread: [UInt64: (name: String, cpu: Double)])?
     /// Captured from the first consumeWindow() call on the main thread
     /// (the sampler runs on the main actor); pthread_main_thread_np is
     /// not exposed to Swift.
@@ -24,23 +24,30 @@ public enum ThreadCPU {
         let now = snapshot()
         return lock.withLock {
             defer { previous = now }
-            guard let previous else { return "mainCpuMs=0 nodeCpuMs=0 totalCpuMs=0 topThread=none topCpuMs=0" }
+            guard let previous else { return "mainCpuMs=0 nodeCpuMs=0 unnamedCpuMs=0 totalCpuMs=0 topThread=none topCpuMs=0" }
             let main = max(0, now.main - previous.main)
             let total = max(0, now.total - previous.total)
-            var node = 0.0
+            // Build 99: per-thread deltas. Aggregating by name merged every
+            // unnamed thread (NodeMobile's JS thread among them) into one
+            // "unnamed" sum that looked like a single hot thread.
+            var node = 0.0, unnamed = 0.0
             var topName = "none", topDelta = 0.0
-            for (name, cpu) in now.byName {
-                let delta = max(0, cpu - (previous.byName[name] ?? cpu))
-                if name.lowercased().contains("node") { node += delta }
-                if delta > topDelta { topDelta = delta; topName = name }
+            for (id, entry) in now.byThread {
+                let delta = max(0, entry.cpu - (previous.byThread[id]?.cpu ?? entry.cpu))
+                if entry.name.lowercased().contains("node") { node += delta }
+                if entry.name.isEmpty { unnamed += delta }
+                if delta > topDelta {
+                    topDelta = delta
+                    topName = entry.name.isEmpty ? "unnamed#\(id & 0xffff)" : entry.name
+                }
             }
-            let safeName = topName.isEmpty ? "unnamed" : topName.replacingOccurrences(of: " ", with: "_")
-            return String(format: "mainCpuMs=%.0f nodeCpuMs=%.0f totalCpuMs=%.0f topThread=%@ topCpuMs=%.0f",
-                          main, node, total, safeName, topDelta)
+            let safeName = topName.replacingOccurrences(of: " ", with: "_")
+            return String(format: "mainCpuMs=%.0f nodeCpuMs=%.0f unnamedCpuMs=%.0f totalCpuMs=%.0f topThread=%@ topCpuMs=%.0f",
+                          main, node, unnamed, total, safeName, topDelta)
         }
     }
 
-    private static func snapshot() -> (main: Double, total: Double, byName: [String: Double]) {
+    private static func snapshot() -> (main: Double, total: Double, byThread: [UInt64: (name: String, cpu: Double)]) {
         #if canImport(Darwin)
         var threads: thread_act_array_t?
         var count: mach_msg_type_number_t = 0
@@ -53,7 +60,7 @@ public enum ThreadCPU {
                           vm_size_t(Int(count) * MemoryLayout<thread_t>.stride))
         }
         var main = 0.0, total = 0.0
-        var byName: [String: Double] = [:]
+        var byThread: [UInt64: (name: String, cpu: Double)] = [:]
         let capturedMain = lock.withLock { mainPthread }
         for index in 0..<Int(count) {
             let thread = threads[index]
@@ -75,10 +82,10 @@ public enum ThreadCPU {
                 var name = [CChar](repeating: 0, count: 64)
                 let threadName = pthread_getname_np(pthread, &name, name.count) == 0
                     ? String(cString: name) : ""
-                byName[threadName, default: 0] += cpuMs
+                byThread[UInt64(UInt(bitPattern: UnsafeRawPointer(pthread)))] = (threadName, cpuMs)
             }
         }
-        return (main, total, byName)
+        return (main, total, byThread)
         #else
         return (0, 0, [:])
         #endif

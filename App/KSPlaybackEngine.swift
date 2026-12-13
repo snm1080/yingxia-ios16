@@ -151,9 +151,11 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     private(set) var secondarySubtitleBitmaps: [KSPlaybackSubtitleBitmap] = []
     private(set) var secondarySubtitleStyledParts: [SubtitlePart] = []
     private(set) var secondarySubtitleASSRendered = false
-    private(set) var bytesRead: Int64 = 0
-    private(set) var bitrate: Double = 0
-    private(set) var frameRate: Double = 0
+    // Build 99: 1 Hz telemetry is read on the OSD/info panels' own refresh;
+    // publishing it re-evaluated observers every second for no visual gain.
+    @PerceptionIgnored private(set) var bytesRead: Int64 = 0
+    @PerceptionIgnored private(set) var bitrate: Double = 0
+    @PerceptionIgnored private(set) var frameRate: Double = 0
     private(set) var decoder = "auto"
     private(set) var currentDecoder = "准备中"
     private(set) var videoSelection: String?
@@ -836,6 +838,16 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     }
     private func sampleSubtitles(_ player: KSMEPlayer, at frameTime: Double? = nil) {
         guard !seeking else { clearSubtitleOutput(); return }
+        // Build 99: most Hongguo/VOD inputs carry no subtitle stream at all.
+        // The 20 Hz sample still resolved tracks and rebuilt snapshots;
+        // bail out when there is nothing to sample and output is empty.
+        if externalSubtitleDocuments.isEmpty,
+           (player.subtitleDataSouce?.infos ?? []).isEmpty,
+           subtitleLines.isEmpty, secondarySubtitleLines.isEmpty,
+           subtitleStyledParts.isEmpty, secondarySubtitleStyledParts.isEmpty,
+           subtitleBitmaps.isEmpty, secondarySubtitleBitmaps.isEmpty {
+            return
+        }
         let pictureTime = frameTime ?? displayPosition
         let time = pictureTime - subtitleDelay
         let subtitleTracks = player.tracks(mediaType: .subtitle)
@@ -938,10 +950,20 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     }
     private func clearSubtitleOutput() {
         primarySubtitleOutputSnapshot = nil; secondarySubtitleOutputSnapshot = nil
-        subtitleASSRendered = false; secondarySubtitleASSRendered = false
-        subtitleSourceTime = 0; secondarySubtitleSourceTime = 0
-        subtitleLines = []; subtitleImages = []; subtitleBitmaps = []; subtitleStyledParts = []
-        secondarySubtitleLines = []; secondarySubtitleImages = []; secondarySubtitleBitmaps = []; secondarySubtitleStyledParts = []
+        // Build 99: called every sample while seeking; same-value sets
+        // still notify Perception observers.
+        if subtitleASSRendered { subtitleASSRendered = false }
+        if secondarySubtitleASSRendered { secondarySubtitleASSRendered = false }
+        if subtitleSourceTime != 0 { subtitleSourceTime = 0 }
+        if secondarySubtitleSourceTime != 0 { secondarySubtitleSourceTime = 0 }
+        if !subtitleLines.isEmpty { subtitleLines = [] }
+        if !subtitleImages.isEmpty { subtitleImages = [] }
+        if !subtitleBitmaps.isEmpty { subtitleBitmaps = [] }
+        if !subtitleStyledParts.isEmpty { subtitleStyledParts = [] }
+        if !secondarySubtitleLines.isEmpty { secondarySubtitleLines = [] }
+        if !secondarySubtitleImages.isEmpty { secondarySubtitleImages = [] }
+        if !secondarySubtitleBitmaps.isEmpty { secondarySubtitleBitmaps = [] }
+        if !secondarySubtitleStyledParts.isEmpty { secondarySubtitleStyledParts = [] }
     }
     private func refreshTracks() {
         guard let player = core else { return }
@@ -979,7 +1001,8 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     private func refreshPlaybackInfo() {
         guard let player = core else { return }
         let video = player.tracks(mediaType: .video).first { $0.isEnabled }
-        videoBitDepth = (video as? FFmpegAssetTrack).map { Int($0.bitDepth) }.flatMap { $0 > 0 ? $0 : nil }
+        let nextDepth = (video as? FFmpegAssetTrack).map { Int($0.bitDepth) }.flatMap { $0 > 0 ? $0 : nil }
+        if nextDepth != videoBitDepth { videoBitDepth = nextDepth }
         let audio = player.tracks(mediaType: .audio).first { $0.isEnabled }
         var info = PlaybackInfo()
         info.width = Int(presentationSize.width.rounded()); info.height = Int(presentationSize.height.rounded())
@@ -998,7 +1021,8 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if let format = audio?.formatDescription, let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
             info.sampleRate = description.mSampleRate; info.channels = Int(description.mChannelsPerFrame)
         }
-        info.bitrate = bitrate > 0 ? bitrate : nil
+        // Bucketed so playbackInfo does not republish every second.
+        info.bitrate = bitrate > 0 ? (bitrate / 100_000).rounded() * 100_000 : nil
         if info != playbackInfo { playbackInfo = info }
     }
     func thumbnail(at time: Double) async -> CGImage? {
