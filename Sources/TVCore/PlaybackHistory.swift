@@ -235,6 +235,24 @@ extension PlaybackHistoryEntry {
         let now: Date
     }
     @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .background)
+    // Build 97: worst record computation per diagnostic window (the 5 s
+    // playback save's off-main scan), a CPU-burst candidate alongside
+    // persistence drain and the Node proxy.
+    nonisolated private static let recordComputeLock = NSLock()
+    nonisolated(unsafe) private static var recordComputeWindowMaxMs = 0.0
+    nonisolated static func noteRecordComputeMs(_ ms: Double) {
+        recordComputeLock.withLock { recordComputeWindowMaxMs = max(recordComputeWindowMaxMs, ms) }
+    }
+    nonisolated public static func consumePersistDrainWindowMaxMs() -> String {
+        PlaybackHistoryPersistence.consumeDrainWindowMaxMs()
+    }
+    nonisolated public static func consumeRecordComputeWindowMaxMs() -> String {
+        let value = recordComputeLock.withLock { () -> Double in
+            defer { recordComputeWindowMaxMs = 0 }
+            return recordComputeWindowMaxMs
+        }
+        return String(format: "%.1f", value)
+    }
     @PerceptionIgnored private var recordInFlight = false
     @PerceptionIgnored private var queuedRecords: [RecordRequest] = []
     @PerceptionIgnored private var recordWaiters: [CheckedContinuation<Void, Never>] = []
@@ -308,10 +326,12 @@ extension PlaybackHistoryEntry {
         let scope = recordingScope
         let enabled = isEnabled
         recordQueue.async { [weak self] in
+            let computeStarted = ProcessInfo.processInfo.systemUptime
             let next = PlaybackHistory.recordedEntries(snapshot, confirmedArtwork: artwork,
                                             recordingScope: scope, isEnabled: enabled,
                                             context: request.context, position: request.position,
                                             duration: request.duration, now: request.now)
+            PlaybackHistory.noteRecordComputeMs((ProcessInfo.processInfo.systemUptime - computeStarted) * 1000)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.recordInFlight = false

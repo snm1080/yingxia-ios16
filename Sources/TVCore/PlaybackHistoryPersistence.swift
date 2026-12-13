@@ -78,6 +78,19 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
         cache.prioritize(scopes)
         prioritized[key] = scopes
     }
+    // Build 97: worst single drain (full-entries JSON encode + atomic
+    // write, every 5 s during playback) per diagnostic window. A CPU
+    // burst candidate for the tick spikes that survived CloudSync off.
+    private static let drainLock = NSLock()
+    nonisolated(unsafe) private static var drainWindowMaxMs = 0.0
+    public static func consumeDrainWindowMaxMs() -> String {
+        let value = drainLock.withLock { () -> Double in
+            defer { drainWindowMaxMs = 0 }
+            return drainWindowMaxMs
+        }
+        return String(format: "%.1f", value)
+    }
+
     private func drain() {
         while true {
             let save: Save? = lock.withLock {
@@ -96,6 +109,11 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
                 guard let (waiters, result) = finished else { continue }
                 for waiter in waiters { waiter.resume(returning: result) }
                 return
+            }
+            let drainStarted = ProcessInfo.processInfo.systemUptime
+            defer {
+                let ms = (ProcessInfo.processInfo.systemUptime - drainStarted) * 1000
+                Self.drainLock.withLock { Self.drainWindowMaxMs = max(Self.drainWindowMaxMs, ms) }
             }
             updatePriority(save.entries, cache: save.cache)
             let outcome: Result
