@@ -23,7 +23,7 @@ public struct LogSnapshot: Sendable {
 public final class Diagnostics: @unchecked Sendable {
     public static let shared = Diagnostics()
     public let directory: URL
-    private let queue = DispatchQueue(label: "tvbox.diagnostics", qos: .utility)
+    private let queue = DispatchQueue(label: "tvbox.diagnostics", qos: .background)
     private let lock = NSLock()
     private var pending: [LogEntry] = []
     private var scheduled = false

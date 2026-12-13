@@ -234,7 +234,7 @@ extension PlaybackHistoryEntry {
         let duration: Double
         let now: Date
     }
-    @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .utility)
+    @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .background)
     @PerceptionIgnored private var recordInFlight = false
     @PerceptionIgnored private var queuedRecords: [RecordRequest] = []
     @PerceptionIgnored private var recordWaiters: [CheckedContinuation<Void, Never>] = []

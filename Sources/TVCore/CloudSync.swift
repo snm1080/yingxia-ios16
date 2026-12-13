@@ -108,7 +108,14 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     let apply: @MainActor ([CloudSyncItem<Value>]) -> Void
     /// Owned by `queue` after init.
     nonisolated(unsafe) var ledger: CloudSyncLedger<Value>
-    private let queue = DispatchQueue(label: "yingxia.cloudsync.channel", qos: .utility)
+    // Build 96: background QoS. The history flush computation (identity
+    // encodes for hundreds of entries, note/merge, JSON encode, lzfse
+    // compression, atomic write) is a CPU burst every ~30 s during
+    // playback; at utility QoS it competed with decoding and the Node
+    // proxy on the A12 and the main thread's scheduling slipped
+    // 140–260 ms (watchdog/tick spikes with every main-actor slice
+    // under 1 ms). Sync timeliness does not need utility priority.
+    private let queue = DispatchQueue(label: "yingxia.cloudsync.channel", qos: .background)
     /// Set by `adoptAccount()`: the ledger now describes another account's past, so the next flush starts from
     /// the new account's copy.
     var adoptingAccount = false
@@ -173,6 +180,8 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     nonisolated private func computeOutcome(sequence seq: UInt64,
                                             current: @Sendable () -> [String: Value],
                                             cloudData: Data?, adopting: Bool, now: Date) -> Outcome {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { CloudSync.noteComputeMs((ProcessInfo.processInfo.systemUptime - started) * 1000) }
         var outcome = Outcome(sequence: seq)
         let cutoff = now.addingTimeInterval(-CloudSync.removalLifetime)
         if adopting {
@@ -184,10 +193,14 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
         remote.prune(before: cutoff)
         let incoming = ledger.merge(remote)
         ledger.prune(before: cutoff)
-        if noted || incoming { outcome.saveError = save() }
+        // Build 96: encode the ledger once; the file save and the cloud
+        // push (compressed form of the same JSON) share it instead of
+        // encoding hundreds of entries twice per flush.
+        let encoded = (noted || incoming || ledger != remote) ? try? JSONEncoder().encode(ledger) : nil
+        if noted || incoming { outcome.saveError = save(encoded) }
         if incoming { outcome.liveToApply = ledger.live }
         guard ledger != remote else { return outcome }
-        pushOutcome(&outcome)
+        pushOutcome(&outcome, json: encoded)
         return outcome
     }
 
@@ -203,19 +216,20 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
             // emptying them.
             ledger = CloudSyncLedger()
             guard ledger.note(current(), now: now) else { return }
-            outcome.saveError = save()
-            pushOutcome(&outcome)
+            let encoded = try? JSONEncoder().encode(ledger)
+            outcome.saveError = save(encoded)
+            pushOutcome(&outcome, json: encoded)
             return
         }
         guard var remote = CloudSync.decode(CloudSyncLedger<Value>.self, from: data) else { return }
         remote.prune(before: cutoff)
         ledger = remote
-        outcome.saveError = save()
+        outcome.saveError = save(try? JSONEncoder().encode(ledger))
         outcome.liveToApply = ledger.live
     }
 
-    nonisolated private func pushOutcome(_ outcome: inout Outcome) {
-        guard let data = CloudSync.encode(ledger) else { return }
+    nonisolated private func pushOutcome(_ outcome: inout Outcome, json: Data?) {
+        guard let json, let data = try? (json as NSData).compressed(using: .lzfse) as Data else { return }
         guard data.count <= CloudSync.valueLimit else {
             outcome.overLimitBytes = data.count
             return
@@ -223,10 +237,11 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
         outcome.pushData = data
     }
 
-    nonisolated private func save() -> String? {
+    nonisolated private func save(_ encoded: Data?) -> String? {
         do {
+            guard let encoded else { throw CocoaError(.fileWriteUnknown) }
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(ledger).write(to: file, options: .atomic)
+            try encoded.write(to: file, options: .atomic)
             return nil
         } catch {
             return "\(error)"
@@ -373,6 +388,24 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
 
     nonisolated private static let mainThreadLock = NSLock()
     nonisolated(unsafe) private static var mainThreadWindowMaxMs = 0.0
+    nonisolated(unsafe) private static var computeWindowMaxMs = 0.0
+
+    /// Build 96: worst background flush computation since the last
+    /// consume, across every channel. The player.frames diagnostic
+    /// reads it per 10 s window to correlate CPU bursts with tick
+    /// spikes (main-actor slices alone measured ~0 while spikes
+    /// remained, pointing at scheduling contention, not blocking).
+    nonisolated static func noteComputeMs(_ ms: Double) {
+        mainThreadLock.withLock { computeWindowMaxMs = max(computeWindowMaxMs, ms) }
+    }
+
+    nonisolated public static func consumeComputeWindowMaxMs() -> String {
+        let value = mainThreadLock.withLock { () -> Double in
+            defer { computeWindowMaxMs = 0 }
+            return computeWindowMaxMs
+        }
+        return String(format: "%.1f", value)
+    }
 
     nonisolated static func noteMainThreadMs(_ ms: Double) {
         mainThreadLock.withLock { mainThreadWindowMaxMs = max(mainThreadWindowMaxMs, ms) }

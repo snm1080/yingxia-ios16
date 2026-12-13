@@ -25,7 +25,7 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
     }
 
     private let file: URL
-    private let queue = DispatchQueue(label: "yingxia.history.persistence", qos: .utility)
+    private let queue = DispatchQueue(label: "yingxia.history.persistence", qos: .background)
     private let lock = NSLock()
     private var revision: UInt64 = 0
     private var latest: Save?
