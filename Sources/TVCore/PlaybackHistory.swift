@@ -259,6 +259,9 @@ extension PlaybackHistoryEntry {
     nonisolated public static func consumePersistDrainWindowMaxMs() -> String {
         PlaybackHistoryPersistence.consumeDrainWindowMaxMs()
     }
+    nonisolated public static func consumePersistBreakdownWindow() -> String {
+        PlaybackHistoryPersistence.consumeBreakdownWindow()
+    }
     nonisolated public static func consumeRecordComputeWindowMaxMs() -> String {
         let value = recordComputeLock.withLock { () -> Double in
             defer { recordComputeWindowMaxMs = 0 }

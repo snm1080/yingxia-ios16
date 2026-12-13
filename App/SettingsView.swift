@@ -1334,6 +1334,7 @@ struct LicensesView: View {
 }
 
 struct DiagnosticsView: View {
+    @AppStorage(MainThreadSampler.enabledKey) private var mainThreadSampler = true
     @State private var entries: [LogEntry] = []
     @State private var level = "all"
     @State private var search = ""
@@ -1400,6 +1401,8 @@ struct DiagnosticsView: View {
             Text(L10n.text("Runtime Activity")).font(.system(size: 24, weight: .bold))
             #endif
             Text(L10n.text("Inspect plugin requests and errors.")).font(.system(size: 17)).foregroundStyle(.secondary)
+            Toggle(L10n.text("Main-thread stack sampler"), isOn: $mainThreadSampler)
+                .font(.system(size: 15))
         }
     }
     private var actions: some View {

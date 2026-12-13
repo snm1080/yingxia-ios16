@@ -110,30 +110,50 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
         }
         return String(format: "%.1f", value)
     }
+    // Build 100: build 99's per-entry encode cache did not move
+    // persistDrainMaxMs (~64 ms), so split the drain into priority,
+    // encode/assembly and atomic write, with cache hits/misses and
+    // file size, to see which part actually costs.
+    nonisolated(unsafe) private static var breakdownMaxMs = (priority: 0.0, encode: 0.0, write: 0.0)
+    nonisolated(unsafe) private static var breakdownLast = (hits: 0, misses: 0, bytes: 0)
+    public static func consumeBreakdownWindow() -> String {
+        drainLock.withLock {
+            defer {
+                breakdownMaxMs = (0, 0, 0)
+                breakdownLast = (0, 0, 0)
+            }
+            return String(format: "persistPriorityMaxMs=%.1f persistEncodeMaxMs=%.1f persistWriteMaxMs=%.1f persistCacheHits=%d persistCacheMisses=%d persistBytes=%d",
+                          breakdownMaxMs.priority, breakdownMaxMs.encode, breakdownMaxMs.write,
+                          breakdownLast.hits, breakdownLast.misses, breakdownLast.bytes)
+        }
+    }
 
     // Build 99: per-entry encoded cache. During playback only the head
     // entry changes every 5 s; re-encoding ~600 entries cost ~64 ms of
     // utility-queue CPU per drain. The assembled bytes are the same JSON
     // array JSONEncoder would produce (default date strategy per entry).
     private var encodedCache: [PlaybackHistoryEntry: Data] = [:]
-    private func encodeIncrementally(_ entries: [PlaybackHistoryEntry]) throws -> Data {
+    private func encodeIncrementally(_ entries: [PlaybackHistoryEntry]) throws -> (data: Data, hits: Int, misses: Int) {
         if encodedCache.count > entries.count * 2 + 64 { encodedCache.removeAll(keepingCapacity: true) }
         let encoder = JSONEncoder()
         var data = Data()
         data.reserveCapacity(entries.count * 512)
         data.append(UInt8(ascii: "["))
+        var hits = 0, misses = 0
         for (index, entry) in entries.enumerated() {
             if index > 0 { data.append(UInt8(ascii: ",")) }
             if let cached = encodedCache[entry] {
+                hits += 1
                 data.append(cached)
             } else {
+                misses += 1
                 let encoded = try encoder.encode(entry)
                 encodedCache[entry] = encoded
                 data.append(encoded)
             }
         }
         data.append(UInt8(ascii: "]"))
-        return data
+        return (data, hits, misses)
     }
 
     private func drain() {
@@ -169,14 +189,28 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
                 let ms = (ProcessInfo.processInfo.systemUptime - drainStarted) * 1000
                 Self.drainLock.withLock { Self.drainWindowMaxMs = max(Self.drainWindowMaxMs, ms) }
             }
+            let priorityStarted = ProcessInfo.processInfo.systemUptime
             updatePriority(save.entries, cache: save.cache)
+            let priorityMs = (ProcessInfo.processInfo.systemUptime - priorityStarted) * 1000
+            var encodeMs = 0.0, writeMs = 0.0, hits = 0, misses = 0, bytes = 0
             let outcome: Result
             do {
-                let data = try encodeIncrementally(save.entries)
+                let encodeStarted = ProcessInfo.processInfo.systemUptime
+                let encoded = try encodeIncrementally(save.entries)
+                encodeMs = (ProcessInfo.processInfo.systemUptime - encodeStarted) * 1000
+                hits = encoded.hits; misses = encoded.misses; bytes = encoded.data.count
+                let writeStarted = ProcessInfo.processInfo.systemUptime
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: file, options: .atomic)
+                try encoded.data.write(to: file, options: .atomic)
+                writeMs = (ProcessInfo.processInfo.systemUptime - writeStarted) * 1000
                 outcome = Result(revision: save.revision, error: nil)
             } catch { outcome = Result(revision: save.revision, error: error.localizedDescription) }
+            Self.drainLock.withLock {
+                Self.breakdownMaxMs.priority = max(Self.breakdownMaxMs.priority, priorityMs)
+                Self.breakdownMaxMs.encode = max(Self.breakdownMaxMs.encode, encodeMs)
+                Self.breakdownMaxMs.write = max(Self.breakdownMaxMs.write, writeMs)
+                Self.breakdownLast = (hits, misses, bytes)
+            }
             lock.withLock { result = outcome }
             save.completed(outcome)
         }
