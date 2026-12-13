@@ -128,11 +128,14 @@ struct NativeDanmakuSurface: UIViewRepresentable {
             transportObservationGeneration += 1
             observeTransport()
         }
-        input.renderer.refreshPreferences()
+        // Build 98: updateUIView fires on every player-surface body
+        // re-evaluation; preference refresh is already driven by the
+        // UserDefaults change observer, so skip it when nothing changed.
         guard configuration != next else {
             if clockChanged { layerClock.invalidate(); needsFrame = true; updateDisplaySchedule() }
             return
         }
+        input.renderer.refreshPreferences()
         if configuration?.revision != next.revision || configuration?.sourceID != next.sourceID || configuration?.count != next.count {
             input.renderer.load(input.comments, sourceID: input.sourceID)
         }

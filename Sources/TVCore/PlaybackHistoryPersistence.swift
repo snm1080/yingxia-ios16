@@ -25,12 +25,16 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
     }
 
     private let file: URL
-    private let queue = DispatchQueue(label: "yingxia.history.persistence", qos: .background)
+    // Build 98: utility, not background (background stretched the drain
+    // to 108-170 ms wall in build 97), plus a coalesce delay below so
+    // the 5 s playback save does not re-encode ~600 entries every tick.
+    private let queue = DispatchQueue(label: "yingxia.history.persistence", qos: .utility)
     private let lock = NSLock()
     private var revision: UInt64 = 0
     private var latest: Save?
     private var pending: Save?
     private var running = false
+    private var draining = false
     private var result = Result(revision: 0, error: nil)
     private var waiters: [CheckedContinuation<Result, Never>] = []
     // Accessed only on the utility queue, including initial cache prioritization.
@@ -52,7 +56,10 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
             let start = !running; running = true
             return (revision, start)
         }
-        if start { queue.async { self.drain() } }
+        // Coalesce: the playback save enqueues every 5 s; waiting 2 s
+        // lets a burst of enqueues collapse into one encode+write of
+        // the latest snapshot. flush() bypasses the delay.
+        if start { queue.asyncAfter(deadline: .now() + 2) { self.drain() } }
         return submittedRevision
     }
     /// Waits until the shared file writer is idle, including newer saves submitted while waiting.
@@ -62,14 +69,27 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
             let start = lock.withLock {
                 if !running, result.error == nil { continuation.resume(returning: result); return false }
                 waiters.append(continuation)
-                guard !running, let latest else { return false }
+                if running {
+                    // A coalesce-delayed drain may be pending; start it
+                    // now instead of waiting out the delay.
+                    return !draining
+                }
+                guard let latest else { return false }
                 pending = latest; running = true
                 return true
             }
             if start { queue.async { self.drain() } }
         }
     }
+    // Accessed only on the persistence queue.
+    private var lastPrioritySignature: String?
     private func updatePriority(_ entries: [PlaybackHistoryEntry], cache: MediaCache) {
+        // Build 98: during playback only the head entry's position
+        // changes; the scope set is identical, so skip rebuilding it
+        // (600 identity builds) on every drain.
+        let signature = "\(entries.count)|\(entries.first?.context.videoID ?? "")|\(entries.first?.context.episodeID ?? "")|\(entries.last?.context.videoID ?? "")"
+        guard signature != lastPrioritySignature else { return }
+        lastPrioritySignature = signature
         let scopes = Set(entries.flatMap { entry in
             [entry.context.id] + (entry.context.poster.map { [PosterResource.artworkScope($0)] } ?? [])
         })
@@ -92,6 +112,15 @@ final class PlaybackHistoryPersistence: @unchecked Sendable {
     }
 
     private func drain() {
+        // The coalesce timer and a flush can both dispatch drain; only
+        // one runs, the other finds pending already taken.
+        let proceed = lock.withLock { () -> Bool in
+            if draining { return false }
+            draining = true
+            return true
+        }
+        guard proceed else { return }
+        defer { lock.withLock { draining = false } }
         while true {
             let save: Save? = lock.withLock {
                 guard let save = pending else { return nil }

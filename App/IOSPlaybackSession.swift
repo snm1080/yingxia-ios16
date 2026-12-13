@@ -748,9 +748,11 @@ import TVCore
     }
     private func updatePictureState() {
         guard recovery == nil else { return }
-        buffering = engine.buffering
+        // Build 98: onTick runs at 20 Hz; same-value Perception sets still
+        // notify, re-evaluating the player surface body every tick.
+        if buffering != engine.buffering { buffering = engine.buffering }
         guard engine.isReady, !restoringPosition, pendingResume == nil else { return }
-        loading = false
+        if loading { loading = false }
         if engine.hasPicture && !showsPicture {
             Diagnostics.shared.record(.info, "player.startup", "stage=first-picture elapsed=\(Date().timeIntervalSince(preparationStarted))")
             steps = []
@@ -759,7 +761,7 @@ import TVCore
             reresolveEscalated = false; reresolveEscalatedEpisode = nil; siteRecoveryEpisode = nil; siteRecoveryInFlight = false
             reresolveBackoffAttempts = 0
         }
-        showsPicture = engine.hasPicture
+        if showsPicture != engine.hasPicture { showsPicture = engine.hasPicture }
         // Playback running well past a recorded bad spot retires it: a
         // failure further along is a new spot, not a repeat of this one.
         if let furthest = decoderBadSpots.map({ $0.position }).max(), position > furthest + 45 { decoderBadSpots.removeAll() }
@@ -810,7 +812,7 @@ import TVCore
         let comments = danmaku
         let window = comments.filter { $0.time >= position - 8 && $0.time <= position }.count
         Diagnostics.shared.record(.info, "player.frames",
-            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) tickSchedLateMaxMs=\(String(format: "%.1f", counters.tickSchedLateMaxMs)) tickSchedLateMeanMs=\(String(format: "%.2f", schedLateMeanMs)) drawMaxMs=\(String(format: "%.1f", counters.drawMaxMs)) watchdogMaxMs=\(MainThreadWatchdog.shared.consumeWindowMaxMs()) sampleMaxMs=\(String(format: "%.1f", engine.consumeSampleMaxMs())) saveHistoryMaxMs=\(String(format: "%.1f", saveHistoryMaxMs)) syncReportMaxMs=\(WebHTVSync.shared.consumeReportWindowMaxMs()) cloudSyncMaxMs=\(CloudSync.consumeWindowMaxMs()) cloudSyncComputeMaxMs=\(CloudSync.consumeComputeWindowMaxMs()) persistDrainMaxMs=\(PlaybackHistory.consumePersistDrainWindowMaxMs()) recordComputeMaxMs=\(PlaybackHistory.consumeRecordComputeWindowMaxMs()) \(ThreadCPU.consumeWindow()) frameSummaryMaxMs=\(String(format: "%.1f", frameSummaryMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) tickSchedLateMaxMs=\(String(format: "%.1f", counters.tickSchedLateMaxMs)) tickSchedLateMeanMs=\(String(format: "%.2f", schedLateMeanMs)) drawMaxMs=\(String(format: "%.1f", counters.drawMaxMs)) watchdogMaxMs=\(MainThreadWatchdog.shared.consumeWindowMaxMs()) sampleMaxMs=\(String(format: "%.1f", engine.consumeSampleMaxMs())) saveHistoryMaxMs=\(String(format: "%.1f", saveHistoryMaxMs)) syncReportMaxMs=\(WebHTVSync.shared.consumeReportWindowMaxMs()) cloudSyncMaxMs=\(CloudSync.consumeWindowMaxMs()) cloudSyncComputeMaxMs=\(CloudSync.consumeComputeWindowMaxMs()) persistDrainMaxMs=\(PlaybackHistory.consumePersistDrainWindowMaxMs()) recordComputeMaxMs=\(PlaybackHistory.consumeRecordComputeWindowMaxMs()) posPublish=\(engine.consumePositionPublishCount()) entriesAssign=\(PlaybackHistory.consumeEntriesAssignCount()) \(ThreadCPU.consumeWindow()) frameSummaryMaxMs=\(String(format: "%.1f", frameSummaryMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
         saveHistoryMaxMs = 0
         frameSummaryMaxMs = 0
     }
@@ -862,12 +864,13 @@ import TVCore
             var ticks = 0
             while !Task.isCancelled {
                 guard let self, self.generation == active else { return }
-                self.buffering = self.engine.buffering
+                if self.buffering != self.engine.buffering { self.buffering = self.engine.buffering }
                 self.updatePictureState()
                 if self.needsVideoCacheActivation { self.activateVideoCache() }
                 let bytes = self.engine.bytesRead
-                self.transfer.received = bytes
-                self.transfer.required = self.engine.bitrate > 0 ? self.engine.bitrate / 8 : nil
+                if self.transfer.received != bytes { self.transfer.received = bytes }
+                let required = self.engine.bitrate > 0 ? self.engine.bitrate / 8 : nil
+                if self.transfer.required != required { self.transfer.required = required }
                 if var throttle = self.throttle, !self.paused {
                     throttle.update(ahead: max(0, self.engine.bufferedPosition - self.position), waiting: self.buffering,
                                     videoLag: self.engine.boostVideoLag)

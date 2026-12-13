@@ -234,7 +234,20 @@ extension PlaybackHistoryEntry {
         let duration: Double
         let now: Date
     }
-    @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .background)
+    // Build 98: utility, not background — background QoS stretched the
+    // 5 s record scan to 400-560 ms wall time (build 97), spreading CPU
+    // contention across the whole window instead of a short burst.
+    @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .utility)
+    /// Build 98: entries assignments per diagnostic window (each one
+    /// invalidates every history observer).
+    nonisolated private static let entriesAssignLock = NSLock()
+    nonisolated(unsafe) private static var entriesAssignCount = 0
+    nonisolated static func noteEntriesAssign() {
+        entriesAssignLock.withLock { entriesAssignCount += 1 }
+    }
+    nonisolated public static func consumeEntriesAssignCount() -> Int {
+        entriesAssignLock.withLock { defer { entriesAssignCount = 0 }; return entriesAssignCount }
+    }
     // Build 97: worst record computation per diagnostic window (the 5 s
     // playback save's off-main scan), a CPU-burst candidate alongside
     // persistence drain and the Node proxy.
@@ -379,22 +392,38 @@ extension PlaybackHistoryEntry {
            context.artworkDecisionDate == nil || known.confirmedAt > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(known.poster, headers: known.headers, confirmed: known.confirmed, confirmedAt: known.confirmedAt)
         }
+        // Build 98: cheap field prefilter before any identity string is
+        // built. entry.id embeds scope+flag+episode; equality implies the
+        // plain fields match, so most of the ~600 entries reject on
+        // string compares alone instead of scope-cache key building.
+        let identity = context.historyIdentity
+        func sameEpisode(_ candidate: PlaybackHistoryContext) -> Bool {
+            candidate.episodeID == context.episodeID && candidate.episodeFlag == context.episodeFlag
+                && candidate.videoID == context.videoID && candidate.sourceKey == context.sourceKey
+                && candidate.historyIdentity == identity
+        }
         if let old = latestArtworkDecision(in: entries, for: context),
            context.artworkDecisionDate == nil || (old.artworkDecisionDate ?? .distantPast) > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(old.poster, headers: old.posterHeaders ?? [:], confirmed: old.posterIsConfirmed == true,
                                              confirmedAt: old.artworkDecisionDate)
         } else if context.poster == nil, context.artworkDecisionDate == nil,
-                  let old = entries.first(where: { $0.id == context.historyIdentity }),
+                  let old = entries.first(where: { sameEpisode($0.context) }),
                   let image = PosterPresentation.imageURL(old.context.poster) {
             context = context.replacingPoster(image, headers: old.context.posterHeaders ?? [:])
         }
         let entry = PlaybackHistoryEntry(context: context, position: context.readingProgress == nil ? (duration > 0 ? min(position, duration) : position) : 0,
                                          duration: context.readingProgress == nil ? duration : 0, updatedAt: now)
         guard Self.valid(entry) else { return nil }
-        if let old = entries.first(where: { $0.id == entry.id }), old.context == context,
-           abs(old.position - entry.position) < 0.25, old.duration == duration { return nil }
+        let oldIndex = entries.firstIndex(where: { sameEpisode($0.context) })
+        if let oldIndex, entries[oldIndex].context == context,
+           abs(entries[oldIndex].position - entry.position) < 0.25, entries[oldIndex].duration == duration { return nil }
         var next = entries
-        next.removeAll { $0.id == entry.id }
+        if let oldIndex { next.remove(at: oldIndex) }
+        // A duplicate id deeper in the list (should not exist; adopt and
+        // record both dedupe) would survive the single removal above.
+        if next.contains(where: { sameEpisode($0.context) }) {
+            next.removeAll { sameEpisode($0.context) }
+        }
         next.insert(entry, at: 0)
         return Self.bounded(next)
     }
@@ -418,8 +447,12 @@ extension PlaybackHistoryEntry {
     }
     nonisolated private static func latestArtworkDecision(in entries: [PlaybackHistoryEntry],
                                               for reference: PlaybackHistoryContext) -> PlaybackHistoryContext? {
+        // Cheap prefilter first: artworkDecisionDate and plain fields
+        // reject nearly every entry before the scope identity is built.
         entries.lazy.map(\.context).filter {
-            $0.id == reference.id && $0.libraryScope == reference.libraryScope && $0.artworkDecisionDate != nil
+            $0.artworkDecisionDate != nil && $0.videoID == reference.videoID
+                && $0.sourceKey == reference.sourceKey
+                && $0.id == reference.id && $0.libraryScope == reference.libraryScope
         }.max { ($0.artworkDecisionDate ?? .distantPast) < ($1.artworkDecisionDate ?? .distantPast) }
     }
     private func decideArtwork(for reference: PlaybackHistoryContext, poster: URL?, headers: [String: String],
@@ -489,6 +522,9 @@ extension PlaybackHistoryEntry {
         if !removed.isEmpty { onRemove?(removed, true) }
     }
     nonisolated private static func bounded(_ values: [PlaybackHistoryEntry]) -> [PlaybackHistoryEntry] {
+        // Per-scope counts cannot exceed the total; under the limit the
+        // filter below is an identity pass over every entry.
+        if values.count <= limit { return values }
         var counts: [String: Int] = [:]
         return values.filter { entry in
             let scope = entry.context.libraryScope ?? ""
@@ -504,6 +540,7 @@ extension PlaybackHistoryEntry {
     }
 
     private func persist() {
+        Self.noteEntriesAssign()
         persistenceRevision = persistence.enqueue(entries, cache: cache) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.persistenceRevision == result.revision,

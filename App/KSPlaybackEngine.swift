@@ -678,6 +678,18 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         defer { sampleMaxMs = 0 }
         return sampleMaxMs
     }
+    /// Build 98: position publications per diagnostic window. The 20 Hz
+    /// sample used to assign every perceptible property unconditionally;
+    /// Perception notifies on same-value sets too, so the whole player
+    /// surface body re-evaluated 20x/s (mainCpuMs ~2.7 s per 10 s window
+    /// in build 97). Position now publishes at most every 0.2 s of media
+    /// time (danmaku reads displayedVideoTime directly, unaffected), and
+    /// every other property only on change.
+    @PerceptionIgnored private var positionPublishCount = 0
+    func consumePositionPublishCount() -> Int {
+        defer { positionPublishCount = 0 }
+        return positionPublishCount
+    }
     private func sample() {
         let sampleStarted = ProcessInfo.processInfo.systemUptime
         defer {
@@ -685,25 +697,44 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                               (ProcessInfo.processInfo.systemUptime - sampleStarted) * 1000)
         }
         guard let player = core else { return }
-        if !seeking { position = Self.finite(player.currentPlaybackTime) }
-        duration = Self.finite(player.duration)
-        bufferedPosition = max(position, Self.finite(player.playableTime))
-        presentationSize = player.naturalSize
-        if presentationSize.width > 0, presentationSize.height > 0 { lastPresentationSize = presentationSize }
-        hasPicture = player.videoOutput?.pixelBuffer != nil || (player.isReadyToPlay && player.tracks(mediaType: .video).isEmpty)
+        let nextPaused = !wantsPlaying
+        if !seeking {
+            let nextPosition = Self.finite(player.currentPlaybackTime)
+            // Publish at 5 Hz of media time, and immediately on transport
+            // transitions so pause/seek landings show the exact position.
+            if abs(nextPosition - position) >= 0.2 || nextPaused != paused {
+                position = nextPosition
+                positionPublishCount += 1
+            }
+        }
+        let nextDuration = Self.finite(player.duration)
+        if nextDuration != duration { duration = nextDuration }
+        let nextBuffered = max(position, Self.finite(player.playableTime))
+        if abs(nextBuffered - bufferedPosition) >= 0.5 || nextBuffered < bufferedPosition {
+            bufferedPosition = nextBuffered
+        }
+        if player.naturalSize != presentationSize { presentationSize = player.naturalSize }
+        if presentationSize.width > 0, presentationSize.height > 0,
+           presentationSize != lastPresentationSize { lastPresentationSize = presentationSize }
+        let nextHasPicture = player.videoOutput?.pixelBuffer != nil || (player.isReadyToPlay && player.tracks(mediaType: .video).isEmpty)
+        if nextHasPicture != hasPicture { hasPicture = nextHasPicture }
         if hasPicture { hasPresentedPicture = true }
-        isReady = player.isReadyToPlay
-        buffering = wantsPlaying && !failedVideo && player.loadState != .playable
-        paused = !wantsPlaying
+        if player.isReadyToPlay != isReady { isReady = player.isReadyToPlay }
+        let nextBuffering = wantsPlaying && !failedVideo && player.loadState != .playable
+        if nextBuffering != buffering { buffering = nextBuffering }
+        if nextPaused != paused { paused = nextPaused }
         sampleStoppedPicture(player.displayedVideoTime)
-        bytesRead = max(0, player.dynamicInfo?.bytesRead ?? 0)
         let sampleTime = ProcessInfo.processInfo.systemUptime
         // Decode bitrate and display FPS change on the native one-second window.
         // Keep the 50 ms picture/subtitle clock free of repeated format/track work.
         if sampleTime >= nextPlaybackInfoSample {
             nextPlaybackInfoSample = sampleTime + 1
-            bitrate = Double((player.dynamicInfo?.audioBitrate ?? 0) + (player.dynamicInfo?.videoBitrate ?? 0))
-            frameRate = Self.finite(player.dynamicInfo?.displayFPS ?? 0)
+            let nextBytes = max(0, player.dynamicInfo?.bytesRead ?? 0)
+            if nextBytes != bytesRead { bytesRead = nextBytes }
+            let nextBitrate = Double((player.dynamicInfo?.audioBitrate ?? 0) + (player.dynamicInfo?.videoBitrate ?? 0))
+            if nextBitrate != bitrate { bitrate = nextBitrate }
+            let nextFrameRate = Self.finite(player.dynamicInfo?.displayFPS ?? 0)
+            if nextFrameRate != frameRate { frameRate = nextFrameRate }
             refreshPlaybackInfo()
         }
         // One line per open naming the decoder that actually started, with the
