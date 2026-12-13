@@ -1662,7 +1662,7 @@ extension Store {
     session.onPlaybackEnded = { [weak store] in
         guard let store, store.autoPlayNext else { return }
         if let file = store.nextFile(after: channel) { store.playing = file }
-        else if let next = store.nextEpisode(after: channel) { store.selectEpisode(next, from: channel) }
+        else if let next = store.nextEpisode(after: channel) { store.selectEpisode(next, from: channel, entry: "autoNext") }
     }
     // Near the end the next episode is resolved and queued, so it plays on without stopping to load.
     session.playsOn = { [weak store] in store?.autoPlayNext == true }

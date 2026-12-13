@@ -72,6 +72,20 @@ import TVCore
     /// different episode — or a presented picture — starts a new chain.
     @PerceptionIgnored private var reresolveEscalated = false
     @PerceptionIgnored private var reresolveEscalatedEpisode: String?
+    /// Build 91: backoff re-resolves after the one immediate escalation.
+    /// The dou proxy can hand back a cached signed address that is already
+    /// expired (HTTP 400 on open); an immediate re-resolve hits the same
+    /// spider cache and returns the same dead address, so retries wait
+    /// 5/10/20 s for the cache to age out before resolving again. At most
+    /// three, per failure chain; a presented picture or a different
+    /// episode resets the count, and stop() (manual switch, exit) cancels
+    /// a pending wait outright.
+    @PerceptionIgnored private var reresolveBackoffTask: Task<Void, Never>?
+    @PerceptionIgnored private var reresolveBackoffAttempts = 0
+    private static let reresolveBackoffDelays: [Double] = [5, 10, 20]
+    /// Build 91 frame-drop diagnosis: last cumulative core counters the
+    /// 10-second summary differenced against, per sampler generation.
+    @PerceptionIgnored private var lastFrameCounters: (rendered: UInt64, droppedFrames: UInt32, droppedPackets: UInt32)?
     /// Whether the playing channel is armed for the automatic live
     /// re-resolve, and whether this playback already spent it. Builds
     /// 62/63 armed it from the `LiveBundleSources` registry — a
@@ -543,6 +557,7 @@ import TVCore
         // SAME episode, so its spent escalation survives it.
         if Self.episodeKey(channel) != reresolveEscalatedEpisode {
             reresolveEscalated = false; reresolveEscalatedEpisode = nil
+            reresolveBackoffAttempts = 0
         }
         if Self.episodeKey(channel) != siteRecoveryEpisode { siteRecoveryEpisode = nil; siteRecoveryInFlight = false }
         liveReresolveUsed = false
@@ -735,13 +750,39 @@ import TVCore
             // A presented picture closes the failure chain: a failure after
             // this is a new chain and may escalate again.
             reresolveEscalated = false; reresolveEscalatedEpisode = nil; siteRecoveryEpisode = nil; siteRecoveryInFlight = false
+            reresolveBackoffAttempts = 0
         }
         showsPicture = engine.hasPicture
         // Playback running well past a recorded bad spot retires it: a
         // failure further along is a new spot, not a repeat of this one.
         if let furthest = decoderBadSpots.map({ $0.position }).max(), position > furthest + 45 { decoderBadSpots.removeAll() }
     }
+    /// Build 91: one line every 10 s while a sampler runs — frames the
+    /// core actually displayed and dropped in the window, against the
+    /// content spec, danmaku state and speed, so a drop report can be
+    /// aligned with what else the app was doing. Counters are cumulative
+    /// per input; a reopened input restarts them, which the differencing
+    /// reads as a fresh baseline rather than a negative window.
+    private func logFrameSummary() {
+        guard let counters = engine.frameCounters else { lastFrameCounters = nil; return }
+        let previous = lastFrameCounters
+        lastFrameCounters = (counters.rendered, counters.droppedFrames, counters.droppedPackets)
+        guard let previous, counters.rendered >= previous.rendered else { return }
+        let size = engine.presentationSize
+        let comments = danmaku
+        let window = comments.filter { $0.time >= position - 8 && $0.time <= position }.count
+        Diagnostics.shared.record(.info, "player.frames",
+            "rendered=\(counters.rendered - previous.rendered) dropped=\(counters.droppedFrames &- previous.droppedFrames) droppedPackets=\(counters.droppedPackets &- previous.droppedPackets) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+    }
+    /// Build 91: what the session was doing when the main-thread watchdog
+    /// caught a stall, so watchdog lines can be told apart by phase.
+    var diagnosticContext: String {
+        let state = playing == nil && sourceChannel == nil ? "idle"
+            : loading ? "loading" : buffering ? "buffering" : paused ? "paused" : "playing"
+        return "state=\(state) live=\(isLive) danmaku=\(catalogDanmaku.enabled ? "on" : "off") speed=\(engine.speed) pos=\(String(format: "%.1f", position))"
+    }
     private func startSampler(generation active: UUID) {
+        lastFrameCounters = nil
         sampler?.cancel()
         transferTicker?.cancel()
         enhancementTicker?.cancel()
@@ -797,6 +838,7 @@ import TVCore
                 self.queueUpcomingIfDue()
                 ticks += 1
                 if ticks % 5 == 0 { self.saveHistory() }
+                if ticks % 10 == 0 { self.logFrameSummary() }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -836,6 +878,7 @@ import TVCore
             // revive it. Escalate to that once per failure chain before
             // surfacing the error page.
             if escalateToReresolve(failure) { return }
+            if scheduleReresolveBackoff(failure) { return }
             engine.pause()
             error = failure.localizedDescription; loading = false; buffering = false
             Diagnostics.shared.record(.error, "player.recovery", "event=terminal code=\(PlaybackFailureDiagnostics.codes(failure)) addr=\(PlaybackFailureDiagnostics.address((sourceChannel ?? playing)?.url)) \(engine.failureDiagnostic)")
@@ -843,7 +886,7 @@ import TVCore
         }
         if looping { engine.seek(to: 0) { [weak self] ok in if ok { self?.engine.play() } }; return }
         saveHistory(completed: true)
-        if playsOn(), playUpcoming() { return }
+        if playsOn(), playUpcoming(auto: true) { return }
         onPlaybackEnded?()
     }
     /// Spends this failure chain's one escalation: asks the store, through
@@ -865,6 +908,42 @@ import TVCore
         engine.pause()
         error = nil; loading = true; buffering = false
         steps = ["正在重新解析播放地址"]
+        return true
+    }
+    /// Build 91: the immediate escalation already spent itself and the
+    /// re-resolved address failed the same way — the spider cache behind
+    /// it is serving a dead signed address (the proxy's HTTP 400), and
+    /// resolving again at once only re-reads that cache. Wait out the
+    /// backoff ladder (5/10/20 s, three attempts) and resolve afresh
+    /// after each wait; only when the ladder is spent does the failure
+    /// go terminal. False when no escalation was spent (nothing to
+    /// retry through), the ladder is exhausted, or no wiring exists —
+    /// the caller then surfaces the error exactly as before. A manual
+    /// episode switch or exit cancels the wait in stop().
+    private func scheduleReresolveBackoff(_ failure: Error) -> Bool {
+        guard reresolveEscalated, reresolveBackoffTask == nil,
+              reresolveBackoffAttempts < Self.reresolveBackoffDelays.count,
+              let channel = sourceChannel ?? playing, let onEscalateReresolve else { return false }
+        let delay = Self.reresolveBackoffDelays[reresolveBackoffAttempts]
+        reresolveBackoffAttempts += 1
+        let attempt = reresolveBackoffAttempts
+        let active = generation
+        Diagnostics.shared.record(.info, "player.recovery", "event=reresolve-backoff attempt=\(attempt)/\(Self.reresolveBackoffDelays.count) delay=\(delay)s code=\(PlaybackFailureDiagnostics.codes(failure)) addr=\(PlaybackFailureDiagnostics.address(channel.url))")
+        engine.pause()
+        error = nil; loading = true; buffering = false
+        steps = ["正在等待重新解析播放地址"]
+        reresolveBackoffTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, self.generation == active else { return }
+            self.reresolveBackoffTask = nil
+            if onEscalateReresolve(channel) {
+                Diagnostics.shared.record(.info, "player.recovery", "event=reresolve-backoff-fired attempt=\(attempt)")
+                self.steps = ["正在重新解析播放地址"]
+            } else {
+                Diagnostics.shared.record(.error, "player.recovery", "event=terminal code=\(PlaybackFailureDiagnostics.codes(failure)) addr=\(PlaybackFailureDiagnostics.address(channel.url)) \(self.engine.failureDiagnostic)")
+                self.error = failure.localizedDescription; self.loading = false; self.buffering = false
+            }
+        }
         return true
     }
     /// Build 68: the death-time half of the live-form judgement —
@@ -1465,6 +1544,10 @@ import TVCore
         cancelDiscSelection()
         saveHistory()
         generation = UUID()
+        // A manual switch or exit cancels a pending backoff wait at once;
+        // the attempt count survives stop() like the escalation flag, so
+        // the re-resolve's own restart cannot refill the budget.
+        reresolveBackoffTask?.cancel(); reresolveBackoffTask = nil
         recovery?.cancel(); recovery = nil; recoveryAttempts = 0; decoderRecoveryAttempts = 0; lastRecovery = nil
         decoderBadSpots.removeAll(); decoderBadSpotsEpisode = nil
         enhancementTicker?.cancel(); enhancementTicker = nil; selectingDiscTitle = false
@@ -1814,10 +1897,10 @@ import TVCore
               wanted.episodeFlag == prepared.episodeFlag else { return false }
         return playUpcoming()
     }
-    func playUpcoming() -> Bool {
+    func playUpcoming(auto: Bool = false) -> Bool {
         guard let (channel, prepared) = upcoming, !advancing else { return false }
         advancing = true; upcoming = nil
-        Diagnostics.shared.record(.info, "prefetch.fate", "consumed ep=\(Self.episodeLabel(channel))")
+        Diagnostics.shared.record(.info, "prefetch.fate", "consumed ep=\(Self.episodeLabel(channel)) entry=\(auto ? "autoNext" : "episode")")
         let advance = onAdvance, end = onPlaybackEnded, resolve = upcomingEpisode, shouldPlay = playsOn
         saveHistory()
         stop(); begin(channel); sourceChannel = channel

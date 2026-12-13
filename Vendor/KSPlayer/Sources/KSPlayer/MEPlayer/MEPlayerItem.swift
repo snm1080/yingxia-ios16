@@ -1900,6 +1900,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         videoClock.time = time
         videoClock.position = position
         videoDisplayCount += 1
+        dynamicInfo.displayedVideoFrameCount &+= 1
         let diff = videoClock.lastMediaTime - lastVideoDisplayTime
         if diff > 1 {
             dynamicInfo.displayFPS = Double(videoDisplayCount) / diff

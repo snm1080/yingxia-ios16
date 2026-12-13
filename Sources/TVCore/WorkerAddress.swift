@@ -51,6 +51,30 @@ public enum WorkerAddress {
     /// fails exactly like a dead port does today, one layer up.
     nonisolated(unsafe) private static var bases: [String: (base: URL, at: Date)] = [:]
     private static let baseLifetime: TimeInterval = 20
+    /// Build 91: info-level address lines repeat per poster/logo cell —
+    /// 6,814 in one export, each formatted on the caller's thread. The
+    /// same line inside the window is counted, not re-logged; the next
+    /// emission carries the suppressed count, so a port change or a new
+    /// path still shows at once and volume stays visible. Warnings
+    /// (resolve-fallback) are never throttled.
+    nonisolated(unsafe) private static var logThrottle: [String: (at: Date, suppressed: Int)] = [:]
+    private static let logThrottleWindow: TimeInterval = 30
+    private static func logInfo(_ message: String) {
+        let now = Date()
+        let emit: String? = lock.withLock {
+            if logThrottle.count > 512 {
+                logThrottle = logThrottle.filter { now.timeIntervalSince($0.value.at) < logThrottleWindow }
+            }
+            if let last = logThrottle[message], now.timeIntervalSince(last.at) < logThrottleWindow {
+                logThrottle[message] = (last.at, last.suppressed + 1)
+                return nil
+            }
+            let suppressed = logThrottle[message]?.suppressed ?? 0
+            logThrottle[message] = (now, 0)
+            return suppressed > 0 ? message + " suppressed=\(suppressed)" : message
+        }
+        if let emit { Diagnostics.shared.record(.info, "address", emit) }
+    }
 
     // MARK: Identity registry
 
@@ -108,7 +132,7 @@ public enum WorkerAddress {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         parts.scheme = scheme; parts.host = token; parts.port = nil; parts.user = nil; parts.password = nil
         guard let canonical = parts.url else { return url }
-        Diagnostics.shared.record(.info, "address", "event=canonicalized path=\(url.path) port=\(url.port ?? 0)")
+        logInfo("event=canonicalized path=\(url.path) port=\(url.port ?? 0)")
         return canonical
         #else
         return url
@@ -126,7 +150,7 @@ public enum WorkerAddress {
         let result = loopbackAuthority.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "\(scheme)://\(token)")
         if result != text {
-            Diagnostics.shared.record(.info, "address", "event=canonicalized bytes=\(text.utf8.count)")
+            logInfo("event=canonicalized bytes=\(text.utf8.count)")
         }
         return result
         #else
@@ -246,13 +270,13 @@ public enum WorkerAddress {
                 Diagnostics.shared.record(.warning, "address", "event=resolve-fallback kind=url path=\(url.path)")
                 return url
             }
-            Diagnostics.shared.record(.info, "address", "event=resolved via=\(woke ? "wake" : "live") path=\(url.path) port=\(resolved.port ?? 0)")
+            logInfo("event=resolved via=\(woke ? "wake" : "live") path=\(url.path) port=\(resolved.port ?? 0)")
             return resolved
         }
         if isLoopbackWorker(url) {
             #if os(iOS) || os(tvOS)
             if let moved = await EmbeddedNodeHost.shared.relocate(url) {
-                Diagnostics.shared.record(.info, "address", "event=resolved via=relocate path=\(url.path) port=\(moved.port ?? 0)")
+                logInfo("event=resolved via=relocate path=\(url.path) port=\(moved.port ?? 0)")
                 return moved
             }
             #endif
@@ -284,7 +308,7 @@ public enum WorkerAddress {
                 continue
             }
             result = result.replacingOccurrences(of: "\(scheme)://\(token)", with: base.absoluteString)
-            Diagnostics.shared.record(.info, "address", "event=resolved via=\(woke ? "wake" : "live") token=\(token.prefix(8)) port=\(base.port ?? 0)")
+            logInfo("event=resolved via=\(woke ? "wake" : "live") token=\(token.prefix(8)) port=\(base.port ?? 0)")
         }
         return result
     }

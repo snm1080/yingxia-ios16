@@ -107,6 +107,13 @@ public final class Diagnostics: @unchecked Sendable {
                     if let error = self.fileError { throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: error]) }
                     let url = self.directory.appendingPathComponent("diagnostics-export.jsonl")
                     var data = Data()
+                    // Build 91: header line naming the exporting build, so a
+                    // multi-build export can be attributed at a glance. Same
+                    // JSON shape as every other line; parsers need no change.
+                    let info = Bundle.main.infoDictionary
+                    let header = LogEntry(id: UUID(), date: Date(), level: .info, category: "app",
+                        message: "export version=\(info?["CFBundleShortVersionString"] as? String ?? "?") build=\(info?["CFBundleVersion"] as? String ?? "?")")
+                    data.append(try self.encoder.encode(header)); data.append(10)
                     for index in (0..<self.fileCount).reversed() {
                         let file = self.file(index)
                         if FileManager.default.fileExists(atPath: file.path) { data.append(try Data(contentsOf: file)) }

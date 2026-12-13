@@ -33,6 +33,11 @@ import TVCore
         MainThreadWatchdog.shared.start()
         #endif
         SubtitleTranslationSetup.install()
+        // Build 91: every export must say which build produced it; earlier
+        // exports spanned builds 86–90 with no way to attribute a line.
+        let info = Bundle.main.infoDictionary
+        Diagnostics.shared.record(.info, "app",
+            "launch version=\(info?["CFBundleShortVersionString"] as? String ?? "?") build=\(info?["CFBundleVersion"] as? String ?? "?")")
     }
     var body: some Scene {
         WithPerceptionTracking {

@@ -208,6 +208,15 @@ struct KSPlaybackChapter: Identifiable, Equatable {
               let diff = core.dynamicInfo?.audioVideoSyncDiff, diff.isFinite else { return nil }
         return max(0, -diff)
     }
+    /// Build 91 frame-drop diagnosis: cumulative counters from the core,
+    /// differenced by the session's 10-second summary. Nil before an input
+    /// opens; a reopened input starts its counters from zero again.
+    var frameCounters: (rendered: UInt64, droppedFrames: UInt32, droppedPackets: UInt32,
+                        displayFPS: Double, syncDiff: Double)? {
+        guard let info = core?.dynamicInfo else { return nil }
+        return (info.displayedVideoFrameCount, info.droppedVideoFrameCount,
+                info.droppedVideoPacketCount, info.displayFPS, info.audioVideoSyncDiff)
+    }
     /// Direct picture time avoids a prefilling audio queue advancing danmaku ahead of the frame.
     var displayPosition: Double {
         guard let core else { return position }

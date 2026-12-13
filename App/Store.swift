@@ -1385,13 +1385,13 @@ import TVCore
         return candidates.first { $0.flag == sameDrive } ?? candidates.first
     }
 
-    func selectEpisode(_ episode: Episode, from channel: Channel, failed: ((String) -> Void)? = nil) {
+    func selectEpisode(_ episode: Episode, from channel: Channel, failed: ((String) -> Void)? = nil, entry: String = "episode") {
         guard playing == channel, let catalog = catalog(for: channel),
               catalog.video.episodes.contains(episode) else { return }
         cancelEpisodeSelection()
         let request = episodeRequest
         let sourceStarted = Date()
-        Diagnostics.shared.record(.info, "player.startup", "entry=episode request=\(request) stage=resolve-begin")
+        Diagnostics.shared.record(.info, "player.startup", "entry=\(entry) request=\(request) stage=resolve-begin")
         resolvingEpisode = episode; episodeError = nil
         episodeTask = Task { [weak self] in
             guard let self else { return }
@@ -1399,7 +1399,7 @@ import TVCore
             do {
                 let resolved = try await catalog.client.playback(episode)
                 guard !Task.isCancelled, self.episodeRequest == request, self.playing == channel else { return }
-                Diagnostics.shared.record(.info, "player.startup", "entry=episode request=\(request) stage=source-ready elapsed=\(Date().timeIntervalSince(sourceStarted)) addr=\(PlaybackFailureDiagnostics.address(resolved.url))")
+                Diagnostics.shared.record(.info, "player.startup", "entry=\(entry) request=\(request) stage=source-ready elapsed=\(Date().timeIntervalSince(sourceStarted)) addr=\(PlaybackFailureDiagnostics.address(resolved.url))")
                 self.playing = self.catalogChannel(resolved, video: catalog.video, episode: episode, client: catalog.client)
             } catch {
                 guard !Task.isCancelled, self.episodeRequest == request, self.playing == channel else { return }

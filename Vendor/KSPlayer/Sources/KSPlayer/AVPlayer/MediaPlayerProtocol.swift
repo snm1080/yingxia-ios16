@@ -50,6 +50,9 @@ public class DynamicInfo: ObservableObject {
     public var audioVideoSyncDiff = 0.0
     public var droppedVideoFrameCount = UInt32(0)
     public var droppedVideoPacketCount = UInt32(0)
+    /// Cumulative frames handed to the display since this input opened
+    /// (build 91 diagnostic; `displayFPS` alone cannot be differenced).
+    public var displayedVideoFrameCount = UInt64(0)
     init(metadata: @escaping () -> [String: String], bytesRead: @escaping () -> Int64, audioBitrate: @escaping () -> Int, videoBitrate: @escaping () -> Int) {
         metadataBlock = metadata
         bytesReadBlock = bytesRead
