@@ -1002,7 +1002,13 @@ import TVCore
         // Snapshot the entries array on the main actor; building the
         // id-keyed dictionary (an identity encode per entry) runs on the
         // channel's background queue (build 95 frame-drop fix).
-        sync.register("history", delay: .seconds(30), snapshot: { history.entries },
+        // Build 97: 30 s flushes made the full-ledger computation a
+        // 600-900 ms CPU burst every 30 s of playback (build 96
+        // cloudSyncComputeMaxMs), and the tick spike landed in the
+        // following window. iCloud history timeliness yields to frame
+        // rate: flush at most every 5 minutes while changes keep
+        // arriving; flushPending on background still lands the latest.
+        sync.register("history", delay: .seconds(300), snapshot: { history.entries },
                       current: { Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) },
                       apply: { history.adopt($0.map(\.value)) })
         sync.register("subscriptions", current: { [weak self] in self?.syncedSubscriptions ?? [:] }, apply: { [weak self] in self?.adoptSubscriptions($0) })

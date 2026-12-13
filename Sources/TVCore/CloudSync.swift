@@ -59,6 +59,9 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
 
     /// Forgets removals older than `date`; every device has long since seen them.
     public mutating func prune(before date: Date) {
+        // Build 97: avoid rebuilding the whole dictionary on every flush
+        // when no tombstone has expired (the common case).
+        guard records.values.contains(where: { $0.value == nil && $0.stamp < date }) else { return }
         records = records.filter { $0.value.value != nil || $0.value.stamp >= date }
     }
 
@@ -108,14 +111,21 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     let apply: @MainActor ([CloudSyncItem<Value>]) -> Void
     /// Owned by `queue` after init.
     nonisolated(unsafe) var ledger: CloudSyncLedger<Value>
-    // Build 96: background QoS. The history flush computation (identity
-    // encodes for hundreds of entries, note/merge, JSON encode, lzfse
-    // compression, atomic write) is a CPU burst every ~30 s during
-    // playback; at utility QoS it competed with decoding and the Node
-    // proxy on the A12 and the main thread's scheduling slipped
-    // 140–260 ms (watchdog/tick spikes with every main-actor slice
-    // under 1 ms). Sync timeliness does not need utility priority.
-    private let queue = DispatchQueue(label: "yingxia.cloudsync.channel", qos: .background)
+    // Build 96 dropped this queue to background QoS; build 96 data
+    // showed that only stretched the burst (cloudSyncComputeMaxMs
+    // 607–898 ms every ~30 s, tick spike in the following window,
+    // dropped back up). Build 97 makes the burst itself rare (history
+    // delay 30 s → 300 s) and lighter (identity cache, cached remote
+    // decode below), so utility QoS again: a shorter burst contends
+    // for less wall time than a stretched one.
+    private let queue = DispatchQueue(label: "yingxia.cloudsync.channel", qos: .utility)
+    /// Build 97: the cloud copy usually does not change between flushes
+    /// (only this device's position updates do), yet every flush decoded
+    /// the whole remote ledger (decompress + JSON decode of hundreds of
+    /// entries). Cache the decode keyed by the exact cloud bytes.
+    /// Owned by `queue`.
+    nonisolated(unsafe) private var cachedRemoteData: Data?
+    nonisolated(unsafe) private var cachedRemoteLedger: CloudSyncLedger<Value>?
     /// Set by `adoptAccount()`: the ledger now describes another account's past, so the next flush starts from
     /// the new account's copy.
     var adoptingAccount = false
@@ -189,7 +199,14 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
             return outcome
         }
         let noted = ledger.note(current(), now: now)
-        var remote = cloudData.flatMap { CloudSync.decode(CloudSyncLedger<Value>.self, from: $0) } ?? CloudSyncLedger()
+        var remote: CloudSyncLedger<Value>
+        if let cloudData, cloudData == cachedRemoteData, let cached = cachedRemoteLedger {
+            remote = cached
+        } else {
+            remote = cloudData.flatMap { CloudSync.decode(CloudSyncLedger<Value>.self, from: $0) } ?? CloudSyncLedger()
+            cachedRemoteData = cloudData
+            cachedRemoteLedger = remote
+        }
         remote.prune(before: cutoff)
         let incoming = ledger.merge(remote)
         ledger.prune(before: cutoff)

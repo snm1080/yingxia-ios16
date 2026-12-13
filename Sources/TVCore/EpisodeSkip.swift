@@ -45,9 +45,25 @@ public struct EpisodeSkipSettings: Codable, Equatable, Sendable {
             : String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 
+    // Build 97: scope() is an identity computed per history entry on
+    // every record scan and every CloudSync history flush (hundreds of
+    // entries, several passes). A JSONEncoder encode per call made those
+    // passes a measurable CPU burst during playback, so results are
+    // cached by their inputs. The cache is bounded; identities are
+    // stable strings, so a hit is exact.
+    nonisolated private static let scopeCacheLock = NSLock()
+    nonisolated(unsafe) private static var scopeCache: [String: String] = [:]
+
     public static func scope(origin: URL, source: String, video: String) -> String {
+        let key = "\(origin.absoluteString.utf8.count):\(origin.absoluteString)|\(source.utf8.count):\(source)|\(video)"
+        if let hit = scopeCacheLock.withLock({ scopeCache[key] }) { return hit }
         // JSON encoding avoids collisions between identifiers containing delimiters.
-        String(data: try! JSONEncoder().encode([origin.absoluteString, source, video]), encoding: .utf8)!
+        let value = String(data: try! JSONEncoder().encode([origin.absoluteString, source, video]), encoding: .utf8)!
+        scopeCacheLock.withLock {
+            if scopeCache.count >= 4096 { scopeCache.removeAll() }
+            scopeCache[key] = value
+        }
+        return value
     }
 
     public static func load(scope: String, defaults: UserDefaults = .standard) -> Self {
