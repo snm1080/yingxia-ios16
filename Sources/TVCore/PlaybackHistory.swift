@@ -213,7 +213,7 @@ extension PlaybackHistoryEntry {
     @PerceptionIgnored private let persistence: PlaybackHistoryPersistence
     @PerceptionIgnored private var persistenceRevision: UInt64 = 0
     @PerceptionIgnored private var entriesRevision: UInt64 = 0
-    private struct Artwork {
+    private struct Artwork: Sendable {
         let context: PlaybackHistoryContext
         let poster: URL?
         let headers: [String: String]
@@ -221,6 +221,23 @@ extension PlaybackHistoryEntry {
         let confirmedAt: Date
     }
     @PerceptionIgnored private var confirmedArtwork: [Artwork] = []
+    /// Build 94: the periodic playback save used to run `record` on the main
+    /// actor every 5 s. Its full-entries scans recompute each entry's
+    /// identity (a JSON encode per entry, several passes), which measured
+    /// ~80 ms of main-thread block per save and dropped frames. The async
+    /// path snapshots value state on the main actor, computes the new
+    /// entries on a serial utility queue, and applies on the main actor
+    /// only if nothing else mutated the entries meanwhile.
+    private struct RecordRequest: Sendable {
+        let context: PlaybackHistoryContext
+        let position: Double
+        let duration: Double
+        let now: Date
+    }
+    @PerceptionIgnored private let recordQueue = DispatchQueue(label: "yingxia.history.record", qos: .utility)
+    @PerceptionIgnored private var recordInFlight = false
+    @PerceptionIgnored private var queuedRecords: [RecordRequest] = []
+    @PerceptionIgnored private var recordWaiters: [CheckedContinuation<Void, Never>] = []
     private let cache: MediaCache
     /// Store updates this when the selected subscription changes during playback. Nil leaves explicit
     /// contexts alone (imports); an empty string records in the standalone library.
@@ -253,22 +270,96 @@ extension PlaybackHistoryEntry {
     }
 
     public func record(_ originalContext: PlaybackHistoryContext, position: Double, duration: Double, now: Date = Date()) {
-        guard isEnabled else { return }
-        guard position.isFinite, position >= 0, duration.isFinite, duration >= 0 else { return }
+        refreshPendingEntries()
+        guard let next = Self.recordedEntries(entries, confirmedArtwork: confirmedArtwork,
+                                              recordingScope: recordingScope, isEnabled: isEnabled,
+                                              context: originalContext, position: position,
+                                              duration: duration, now: now) else { return }
+        entries = next
+        persist()
+        onChange?()
+    }
+
+    /// The playback save path: same result as `record`, computed off the
+    /// main actor. Requests run in order on a serial queue; a queued
+    /// request for the same episode is superseded by a newer one (the 5 s
+    /// progress tick), while a different episode's save (including a
+    /// completion) is never dropped. `flushPersistence` waits for the
+    /// queue to drain, so the background/exit save is not lost.
+    public func recordAsync(_ context: PlaybackHistoryContext, position: Double, duration: Double, now: Date = Date()) {
+        let request = RecordRequest(context: context, position: position, duration: duration, now: now)
+        if recordInFlight {
+            if let last = queuedRecords.last, last.context.historyIdentity == context.historyIdentity {
+                queuedRecords[queuedRecords.count - 1] = request
+            } else {
+                queuedRecords.append(request)
+            }
+            return
+        }
+        startRecord(request)
+    }
+
+    private func startRecord(_ request: RecordRequest) {
+        recordInFlight = true
+        refreshPendingEntries()
+        let snapshot = entries
+        let revision = entriesRevision
+        let artwork = confirmedArtwork
+        let scope = recordingScope
+        let enabled = isEnabled
+        recordQueue.async { [weak self] in
+            let next = PlaybackHistory.recordedEntries(snapshot, confirmedArtwork: artwork,
+                                            recordingScope: scope, isEnabled: enabled,
+                                            context: request.context, position: request.position,
+                                            duration: request.duration, now: request.now)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.recordInFlight = false
+                if self.entriesRevision == revision {
+                    if let next {
+                        self.entries = next
+                        self.persist()
+                        self.onChange?()
+                    }
+                } else if self.queuedRecords.first?.context.historyIdentity != request.context.historyIdentity {
+                    // Entries changed while computing (a removal, an adopt, a
+                    // synchronous record): recompute against the fresh state
+                    // instead of applying a stale snapshot over it. A queued
+                    // newer save of the same episode supersedes this one.
+                    self.queuedRecords.insert(request, at: 0)
+                }
+                if !self.queuedRecords.isEmpty {
+                    self.startRecord(self.queuedRecords.removeFirst())
+                } else {
+                    let waiters = self.recordWaiters
+                    self.recordWaiters = []
+                    for waiter in waiters { waiter.resume() }
+                }
+            }
+        }
+    }
+
+    /// Pure form of `record`: the entries after recording, or nil for no
+    /// change. Runs on any queue; every input is a value snapshot.
+    nonisolated private static func recordedEntries(_ entries: [PlaybackHistoryEntry], confirmedArtwork: [Artwork],
+                                        recordingScope: String?, isEnabled: Bool,
+                                        context originalContext: PlaybackHistoryContext,
+                                        position: Double, duration: Double, now: Date) -> [PlaybackHistoryEntry]? {
+        guard isEnabled else { return nil }
+        guard position.isFinite, position >= 0, duration.isFinite, duration >= 0 else { return nil }
         if let reading = originalContext.readingProgress {
-            guard reading.isValid else { return }
-        } else if position < 1 { return }
+            guard reading.isValid else { return nil }
+        } else if position < 1 { return nil }
         var context = originalContext
         if context.poster != nil, PosterPresentation.imageURL(context.poster, excluding: [context.videoID, context.episodeID]) == nil {
             context = context.replacingPoster(nil, confirmedAt: context.posterConfirmedAt)
         }
         if let recordingScope { context.historyScope = recordingScope }
-        refreshPendingEntries()
         if let known = confirmedArtwork.last(where: { $0.context.id == context.id && $0.context.libraryScope == context.libraryScope }),
            context.artworkDecisionDate == nil || known.confirmedAt > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(known.poster, headers: known.headers, confirmed: known.confirmed, confirmedAt: known.confirmedAt)
         }
-        if let old = latestArtworkDecision(for: context),
+        if let old = latestArtworkDecision(in: entries, for: context),
            context.artworkDecisionDate == nil || (old.artworkDecisionDate ?? .distantPast) > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(old.poster, headers: old.posterHeaders ?? [:], confirmed: old.posterIsConfirmed == true,
                                              confirmedAt: old.artworkDecisionDate)
@@ -279,14 +370,13 @@ extension PlaybackHistoryEntry {
         }
         let entry = PlaybackHistoryEntry(context: context, position: context.readingProgress == nil ? (duration > 0 ? min(position, duration) : position) : 0,
                                          duration: context.readingProgress == nil ? duration : 0, updatedAt: now)
-        guard Self.valid(entry) else { return }
+        guard Self.valid(entry) else { return nil }
         if let old = entries.first(where: { $0.id == entry.id }), old.context == context,
-           abs(old.position - entry.position) < 0.25, old.duration == duration { return }
-        entries.removeAll { $0.id == entry.id }
-        entries.insert(entry, at: 0)
-        entries = Self.bounded(entries)
-        persist()
-        onChange?()
+           abs(old.position - entry.position) < 0.25, old.duration == duration { return nil }
+        var next = entries
+        next.removeAll { $0.id == entry.id }
+        next.insert(entry, at: 0)
+        return Self.bounded(next)
     }
 
     /// Existing rows and a session that has not reached its first progress tick share the same
@@ -304,6 +394,10 @@ extension PlaybackHistoryEntry {
         decideArtwork(for: reference, poster: poster, headers: headers, confirmed: false, onlyIfUnchanged: onlyIfUnchanged, decidedAt: decidedAt)
     }
     private func latestArtworkDecision(for reference: PlaybackHistoryContext) -> PlaybackHistoryContext? {
+        Self.latestArtworkDecision(in: entries, for: reference)
+    }
+    nonisolated private static func latestArtworkDecision(in entries: [PlaybackHistoryEntry],
+                                              for reference: PlaybackHistoryContext) -> PlaybackHistoryContext? {
         entries.lazy.map(\.context).filter {
             $0.id == reference.id && $0.libraryScope == reference.libraryScope && $0.artworkDecisionDate != nil
         }.max { ($0.artworkDecisionDate ?? .distantPast) < ($1.artworkDecisionDate ?? .distantPast) }
@@ -374,7 +468,7 @@ extension PlaybackHistoryEntry {
         entries.removeAll(); persist(); onChange?()
         if !removed.isEmpty { onRemove?(removed, true) }
     }
-    private static func bounded(_ values: [PlaybackHistoryEntry]) -> [PlaybackHistoryEntry] {
+    nonisolated private static func bounded(_ values: [PlaybackHistoryEntry]) -> [PlaybackHistoryEntry] {
         var counts: [String: Int] = [:]
         return values.filter { entry in
             let scope = entry.context.libraryScope ?? ""
@@ -382,7 +476,7 @@ extension PlaybackHistoryEntry {
             return counts[scope, default: 0] <= limit
         }
     }
-    private static func valid(_ entry: PlaybackHistoryEntry) -> Bool {
+    nonisolated private static func valid(_ entry: PlaybackHistoryEntry) -> Bool {
         !entry.context.sourceKey.isEmpty && !entry.context.videoID.isEmpty &&
         (entry.context.readingProgress?.isValid ?? true) &&
         entry.position.isFinite && entry.position >= 0 && entry.duration.isFinite && entry.duration >= 0 &&
@@ -410,6 +504,11 @@ extension PlaybackHistoryEntry {
     /// Close/background/restore callers can await durable latest state without blocking rendering.
     /// Entries change immediately; `persistenceError` is updated when this drain completes.
     @discardableResult public func flushPersistence() async -> Bool {
+        // A queued async record must land (and enqueue its save) before the
+        // drain below can promise the latest state is durable.
+        while recordInFlight || !queuedRecords.isEmpty {
+            await withCheckedContinuation { recordWaiters.append($0) }
+        }
         while true {
             let result = await persistence.flush()
             // A newer mutation may arrive before the main actor resumes after the drain.

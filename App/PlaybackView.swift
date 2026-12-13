@@ -1132,7 +1132,7 @@ import IOKit.pwr_mgt
               pendingResume == nil, !restoringPosition, !seekingSegment else { return }
         let length = item.duration.seconds
         let time = completed && length.isFinite ? length : item.currentTime().seconds
-        history.record(context, position: time, duration: length.isFinite ? length : 0)
+        history.recordAsync(context, position: time, duration: length.isFinite ? length : 0)
         WebHTVSync.shared.report(context: context, position: time, duration: length.isFinite ? length : 0, completed: completed)
     }
 

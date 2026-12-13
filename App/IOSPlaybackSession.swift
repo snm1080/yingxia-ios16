@@ -88,6 +88,8 @@ import TVCore
     @PerceptionIgnored private var lastFrameCounters: (rendered: UInt64, cumulative: [UInt32])?
     /// Build 93: worst single saveHistory / logFrameSummary durations in
     /// the window; the summary reports the previous window's own cost.
+    /// Build 94: saveHistory records asynchronously, so saveHistoryMaxMs
+    /// is now the main-actor side only (snapshot + dispatch + sync report).
     @PerceptionIgnored private var lastTickSchedLate: (sumMs: Double, count: UInt32)?
     @PerceptionIgnored private var saveHistoryMaxMs = 0.0
     @PerceptionIgnored private var frameSummaryMaxMs = 0.0
@@ -1429,7 +1431,7 @@ import TVCore
                                    (ProcessInfo.processInfo.systemUptime - saveStarted) * 1000)
         }
         guard let context = historyContext, engine.isReady, pendingResume == nil, !restoringPosition, !seekingSegment, !engine.seeking else { return }
-        history.record(context, position: completed && duration > 0 ? duration : position, duration: duration)
+        history.recordAsync(context, position: completed && duration > 0 ? duration : position, duration: duration)
         WebHTVSync.shared.report(context: context, position: position, duration: duration, completed: completed)
     }
     func choose(quality: Int?) {
