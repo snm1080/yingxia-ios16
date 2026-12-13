@@ -206,7 +206,7 @@ extension PlaybackHistoryEntry {
 /// UserDefaults so a growing history does not hit its size limit.
 @MainActor @Perceptible public final class PlaybackHistory {
     public static let shared = PlaybackHistory()
-    public static let limit = 600
+    nonisolated public static let limit = 600
     public private(set) var entries: [PlaybackHistoryEntry] = []
     public private(set) var persistenceError: String?
     public var isEnabled = true
