@@ -74,9 +74,6 @@ public struct CloudSyncLedger<Value: Codable & Equatable & Sendable>: Codable, E
     }
 }
 
-extension CloudSyncRecord: Sendable where Value: Sendable {}
-extension CloudSyncLedger: Sendable where Value: Sendable {}
-
 @MainActor private protocol CloudSyncChannel: AnyObject {
     var delay: Duration { get }
     func flush(_ cloud: any CloudValueStore, now: Date)
