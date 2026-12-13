@@ -309,13 +309,13 @@ struct NativeDanmakuSurface: UIViewRepresentable {
         // the last present, the layer tree already shows exactly this.
         var signature: [UInt64] = []
         signature.reserveCapacity(sprites.count * 2 + 1)
-        signature.append(opacity.bitPattern)
+        signature.append(UInt64(opacity.bitPattern))
         for sprite in sprites {
             signature.append(sprite.id)
             if let motion = sprite.motion {
                 signature.append(motion.start.bitPattern ^ motion.duration.bitPattern)
             } else {
-                signature.append(sprite.frame.origin.x.bitPattern ^ sprite.frame.origin.y.bitPattern)
+                signature.append(UInt64(sprite.frame.origin.x.bitPattern ^ sprite.frame.origin.y.bitPattern))
             }
         }
         if signature == lastPresentSignature {
