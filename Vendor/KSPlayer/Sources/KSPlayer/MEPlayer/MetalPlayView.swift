@@ -277,14 +277,22 @@ extension MetalPlayView {
     }
 
     @objc private func renderFrame() {
-        guard pictureInPictureTimer == nil else { return }
-        // Build 92: tick interval distribution separates a late render
-        // tick from a late-arriving frame. Pauses reset the baseline in
-        // play()/pause() so idle gaps never count as late ticks.
+        // Build 93: PiP timer owns presentation; reset the tick baseline
+        // so the first tick after PiP does not count the whole PiP span.
+        guard pictureInPictureTimer == nil else { lastTickTime = nil; return }
+        // Build 92/93: tick interval plus scheduling lateness (callback
+        // time minus the link's frame timestamp) and draw() duration
+        // separate a blocked main thread from a slow draw. Pauses reset
+        // the baseline in play()/pause() so idle gaps never count.
         let now = CACurrentMediaTime()
-        if let lastTickTime { renderSource?.recordDisplayTick(interval: now - lastTickTime) }
+        let interval = lastTickTime.map { now - $0 }
         lastTickTime = now
         draw(force: false)
+        if let interval {
+            renderSource?.recordDisplayTick(interval: interval,
+                                            scheduleLate: max(0, now - displayLink.timestamp),
+                                            drawDuration: CACurrentMediaTime() - now)
+        }
     }
 
     private func retryPendingPicture() {

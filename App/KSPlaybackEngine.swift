@@ -218,12 +218,18 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                         catchUpDiff40: UInt32, catchUpDiff60: UInt32, catchUpDiff100: UInt32,
                         ticks: UInt32, ticksLate25: UInt32, tickMaxMs: Double,
                         decoded: UInt32, lateArrival40: UInt32,
-                        lateArrival60: UInt32, lateArrival100: UInt32)? {
+                        lateArrival60: UInt32, lateArrival100: UInt32,
+                        tickSchedLateSumMs: Double, tickSchedLateCount: UInt32,
+                        tickSchedLateMaxMs: Double, drawMaxMs: Double)? {
         guard let info = core?.dynamicInfo else { return nil }
-        // Tick max is a per-window value: consume and reset it here, the
-        // one reader that runs on the summary cadence.
+        // Window maxima are per-window values: consume and reset them
+        // here, the one reader that runs on the summary cadence.
         let tickMaxMs = info.displayTickMaxIntervalMs
         info.displayTickMaxIntervalMs = 0
+        let tickSchedLateMaxMs = info.displayTickScheduleLateMaxMs
+        info.displayTickScheduleLateMaxMs = 0
+        let drawMaxMs = info.displayDrawMaxMs
+        info.displayDrawMaxMs = 0
         return (info.displayedVideoFrameCount, info.droppedVideoFrameCount,
                 info.droppedVideoPacketCount, info.displayFPS, info.audioVideoSyncDiff,
                 info.droppedCatchUpFrameCount, info.droppedTimelineFrameCount,
@@ -232,7 +238,9 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                 info.catchUpDiffOver100Count,
                 info.displayTickCount, info.displayTickLate25Count, tickMaxMs,
                 info.decodedVideoFrameCount, info.lateArrival40To60Count,
-                info.lateArrival60To100Count, info.lateArrivalOver100Count)
+                info.lateArrival60To100Count, info.lateArrivalOver100Count,
+                info.displayTickScheduleLateSumMs, info.displayTickScheduleLateCount,
+                tickSchedLateMaxMs, drawMaxMs)
     }
     /// Direct picture time avoids a prefilling audio queue advancing danmaku ahead of the frame.
     var displayPosition: Double {
@@ -663,7 +671,19 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         else if wantsPlaying { player.play() }
         else { player.pause() }
     }
+    /// Build 93: worst single sample() duration in the summary window,
+    /// consumed by the session's player.frames line.
+    @PerceptionIgnored private var sampleMaxMs = 0.0
+    func consumeSampleMaxMs() -> Double {
+        defer { sampleMaxMs = 0 }
+        return sampleMaxMs
+    }
     private func sample() {
+        let sampleStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            sampleMaxMs = max(sampleMaxMs,
+                              (ProcessInfo.processInfo.systemUptime - sampleStarted) * 1000)
+        }
         guard let player = core else { return }
         if !seeking { position = Self.finite(player.currentPlaybackTime) }
         duration = Self.finite(player.duration)

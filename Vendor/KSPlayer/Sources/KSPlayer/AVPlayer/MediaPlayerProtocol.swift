@@ -69,6 +69,15 @@ public class DynamicInfo: ObservableObject {
     public var displayTickCount = UInt32(0)
     public var displayTickLate25Count = UInt32(0)
     public var displayTickMaxIntervalMs = 0.0
+    // Build 93: split tick lateness into scheduling delay (callback time
+    // minus the display link's frame timestamp; cumulative sum/count for
+    // the window mean, max consumed/reset by the summary) and the draw()
+    // call's own duration (window max, consumed/reset likewise), so a
+    // late tick can be told apart from a slow draw.
+    public var displayTickScheduleLateSumMs = 0.0
+    public var displayTickScheduleLateCount = UInt32(0)
+    public var displayTickScheduleLateMaxMs = 0.0
+    public var displayDrawMaxMs = 0.0
     /// Decoded video frames whose PTS was already >40 ms behind the
     /// audio clock when decoding completed (frame arrived late), bucketed
     /// by lateness; `decodedVideoFrameCount` is the denominator.

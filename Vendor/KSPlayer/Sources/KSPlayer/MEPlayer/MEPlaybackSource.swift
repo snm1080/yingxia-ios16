@@ -103,9 +103,16 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         combinedInfo.catchUpDiffOver100Count = source.catchUpDiffOver100Count
         combinedInfo.displayTickCount = source.displayTickCount
         combinedInfo.displayTickLate25Count = source.displayTickLate25Count
-        // Window max is consumed by the summary reader; hand it over once.
-        combinedInfo.displayTickMaxIntervalMs = source.displayTickMaxIntervalMs
+        // Window maxima are consumed by the summary reader; accumulate
+        // with max so accesses between summaries cannot lose a peak.
+        combinedInfo.displayTickMaxIntervalMs = max(combinedInfo.displayTickMaxIntervalMs, source.displayTickMaxIntervalMs)
         source.displayTickMaxIntervalMs = 0
+        combinedInfo.displayTickScheduleLateSumMs = source.displayTickScheduleLateSumMs
+        combinedInfo.displayTickScheduleLateCount = source.displayTickScheduleLateCount
+        combinedInfo.displayTickScheduleLateMaxMs = max(combinedInfo.displayTickScheduleLateMaxMs, source.displayTickScheduleLateMaxMs)
+        source.displayTickScheduleLateMaxMs = 0
+        combinedInfo.displayDrawMaxMs = max(combinedInfo.displayDrawMaxMs, source.displayDrawMaxMs)
+        source.displayDrawMaxMs = 0
         combinedInfo.decodedVideoFrameCount = source.decodedVideoFrameCount
         combinedInfo.lateArrival40To60Count = source.lateArrival40To60Count
         combinedInfo.lateArrival60To100Count = source.lateArrival60To100Count
@@ -200,7 +207,9 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         return primary.videoEnhancementSnapshot()
     }
     func didDiscardLateVideoFrame() { primary.didDiscardLateVideoFrame() }
-    func recordDisplayTick(interval: TimeInterval) { primary.recordDisplayTick(interval: interval) }
+    func recordDisplayTick(interval: TimeInterval, scheduleLate: TimeInterval, drawDuration: TimeInterval) {
+        primary.recordDisplayTick(interval: interval, scheduleLate: scheduleLate, drawDuration: drawDuration)
+    }
     func setVideo(time: CMTime, position: Int64) { primary.setVideo(time: time, position: position) }
     func getAudioOutputRender() -> AudioFrame? {
         guard !lock.withLock({ closed || failed }) else { return nil }

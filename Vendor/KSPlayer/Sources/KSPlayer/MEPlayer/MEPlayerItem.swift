@@ -1881,17 +1881,30 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         dynamicInfo.droppedVideoFrameCount &+= 1
         dynamicInfo.droppedTimelineFrameCount &+= 1
     }
-    public func recordDisplayTick(interval: TimeInterval) {
+    public func recordDisplayTick(interval: TimeInterval, scheduleLate: TimeInterval, drawDuration: TimeInterval) {
         guard interval.isFinite, interval > 0 else { return }
         dynamicInfo.displayTickCount &+= 1
         if interval > 0.025 { dynamicInfo.displayTickLate25Count &+= 1 }
         dynamicInfo.displayTickMaxIntervalMs = max(dynamicInfo.displayTickMaxIntervalMs, interval * 1000)
+        if scheduleLate.isFinite, scheduleLate >= 0 {
+            dynamicInfo.displayTickScheduleLateSumMs += scheduleLate * 1000
+            dynamicInfo.displayTickScheduleLateCount &+= 1
+            dynamicInfo.displayTickScheduleLateMaxMs = max(dynamicInfo.displayTickScheduleLateMaxMs, scheduleLate * 1000)
+        }
+        if drawDuration.isFinite, drawDuration >= 0 {
+            dynamicInfo.displayDrawMaxMs = max(dynamicInfo.displayDrawMaxMs, drawDuration * 1000)
+        }
     }
     /// Build 92: a decoded frame whose PTS is already behind the audio
     /// clock arrived too late to ever be shown on time — delivery-side
     /// lateness, as opposed to a late display tick.
     func recordDecodedVideoFrame(seconds: TimeInterval) {
-        guard state == .reading, !isFirst, !isSeek, !options.isLoopPlay, options.loopRange == nil else { return }
+        // Build 93: the reader pauses when the buffer is full, so decoded
+        // frames are usually consumed while .paused; the build 92 guard
+        // (.reading only) counted nothing. Denominator first, then the
+        // clock guard for the lateness buckets.
+        guard state == .reading || state == .paused, !isFirst, !isSeek, !options.isLoopPlay, options.loopRange == nil else { return }
+        dynamicInfo.decodedVideoFrameCount &+= 1
         let clockSeconds: TimeInterval?
         if let external = externalAudioClock?() {
             clockSeconds = external.shifted(by: startTime.seconds).getTime()
@@ -1905,7 +1918,6 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         guard let clockSeconds else { return }
         let lateness = clockSeconds - options.videoDelay - seconds
         guard lateness.isFinite else { return }
-        dynamicInfo.decodedVideoFrameCount &+= 1
         if lateness > 0.1 {
             dynamicInfo.lateArrivalOver100Count &+= 1
         } else if lateness > 0.06 {

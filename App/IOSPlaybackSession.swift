@@ -86,6 +86,11 @@ import TVCore
     /// Build 91 frame-drop diagnosis: last cumulative core counters the
     /// 10-second summary differenced against, per sampler generation.
     @PerceptionIgnored private var lastFrameCounters: (rendered: UInt64, cumulative: [UInt32])?
+    /// Build 93: worst single saveHistory / logFrameSummary durations in
+    /// the window; the summary reports the previous window's own cost.
+    @PerceptionIgnored private var lastTickSchedLate: (sumMs: Double, count: UInt32)?
+    @PerceptionIgnored private var saveHistoryMaxMs = 0.0
+    @PerceptionIgnored private var frameSummaryMaxMs = 0.0
     /// Whether the playing channel is armed for the automatic live
     /// re-resolve, and whether this playback already spent it. Builds
     /// 62/63 armed it from the `LiveBundleSources` registry — a
@@ -764,6 +769,11 @@ import TVCore
     /// per input; a reopened input restarts them, which the differencing
     /// reads as a fresh baseline rather than a negative window.
     private func logFrameSummary() {
+        let summaryStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            frameSummaryMaxMs = max(frameSummaryMaxMs,
+                                    (ProcessInfo.processInfo.systemUptime - summaryStarted) * 1000)
+        }
         guard let counters = engine.frameCounters else { lastFrameCounters = nil; return }
         // Build 92 split: every cumulative counter differenced the same
         // way; tickMaxMs is already a per-window value.
@@ -774,15 +784,28 @@ import TVCore
             counters.decoded, counters.lateArrival40, counters.lateArrival60,
             counters.lateArrival100]
         let previous = lastFrameCounters
+        let previousSchedLate = lastTickSchedLate
         lastFrameCounters = (counters.rendered, cumulative)
+        lastTickSchedLate = (counters.tickSchedLateSumMs, counters.tickSchedLateCount)
         guard let previous, counters.rendered >= previous.rendered,
-              previous.cumulative.count == cumulative.count else { return }
+              previous.cumulative.count == cumulative.count else {
+            _ = MainThreadWatchdog.shared.consumeWindowMaxMs()
+            _ = engine.consumeSampleMaxMs()
+            saveHistoryMaxMs = 0
+            return
+        }
+        let schedLateCount = counters.tickSchedLateCount &- (previousSchedLate?.count ?? counters.tickSchedLateCount)
+        let schedLateMeanMs = schedLateCount > 0
+            ? (counters.tickSchedLateSumMs - (previousSchedLate?.sumMs ?? counters.tickSchedLateSumMs)) / Double(schedLateCount)
+            : 0
         let d = zip(cumulative, previous.cumulative).map { $0 &- $1 }
         let size = engine.presentationSize
         let comments = danmaku
         let window = comments.filter { $0.time >= position - 8 && $0.time <= position }.count
         Diagnostics.shared.record(.info, "player.frames",
-            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) tickSchedLateMaxMs=\(String(format: "%.1f", counters.tickSchedLateMaxMs)) tickSchedLateMeanMs=\(String(format: "%.2f", schedLateMeanMs)) drawMaxMs=\(String(format: "%.1f", counters.drawMaxMs)) watchdogMaxMs=\(MainThreadWatchdog.shared.consumeWindowMaxMs()) sampleMaxMs=\(String(format: "%.1f", engine.consumeSampleMaxMs())) saveHistoryMaxMs=\(String(format: "%.1f", saveHistoryMaxMs)) frameSummaryMaxMs=\(String(format: "%.1f", frameSummaryMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+        saveHistoryMaxMs = 0
+        frameSummaryMaxMs = 0
     }
     /// Build 91: what the session was doing when the main-thread watchdog
     /// caught a stall, so watchdog lines can be told apart by phase.
@@ -793,6 +816,7 @@ import TVCore
     }
     private func startSampler(generation active: UUID) {
         lastFrameCounters = nil
+        lastTickSchedLate = nil
         sampler?.cancel()
         transferTicker?.cancel()
         enhancementTicker?.cancel()
@@ -1399,6 +1423,11 @@ import TVCore
         return "\(context.id)|\(context.episodeID)|\(context.episodeFlag)"
     }
     func saveHistory(completed: Bool = false, item: AVPlayerItem? = nil) {
+        let saveStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            saveHistoryMaxMs = max(saveHistoryMaxMs,
+                                   (ProcessInfo.processInfo.systemUptime - saveStarted) * 1000)
+        }
         guard let context = historyContext, engine.isReady, pendingResume == nil, !restoringPosition, !seekingSegment, !engine.seeking else { return }
         history.record(context, position: completed && duration > 0 ? duration : position, duration: duration)
         WebHTVSync.shared.report(context: context, position: position, duration: duration, completed: completed)
