@@ -25,6 +25,12 @@ struct LiveChannelPanel: View {
     /// panel sizes to its content below this, WebHTV-style.
     var maxWidth: CGFloat = 460
 
+    /// WebHTV classic selected row: colorSecondaryContainer (Silent deep
+    /// purple #65537E) at alpha 0.85, near-white text. Not Brand.accent
+    /// (grey-white) — Sam asked for the old line's purple.
+    static let selectedPurple = Color(red: 0x65 / 255, green: 0x53 / 255, blue: 0x7E / 255)
+        .opacity(0.85)
+
     private var groups: [String] {
         var seen: [String] = []
         for channel in channels where !seen.contains(channel.group) { seen.append(channel.group) }
@@ -90,7 +96,14 @@ struct LiveChannelPanel: View {
                 channelColumn.frame(width: channelWidth)
             }
             .foregroundStyle(.white.opacity(0.96))
-            .localPlayerGlassSurface(cornerRadius: 22)
+            // Build 103 old-line (WebHTV classic) look: no black overlay
+            // plate and a lighter material, so the video shows through;
+            // the rows carry the contrast (purple selected, white 0.14
+            // unselected), like selector_live_classic.
+            .background {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(.ultraThinMaterial).opacity(0.45)
+            }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .contain)
@@ -125,9 +138,9 @@ struct LiveChannelPanel: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
-                .background(selected ? Color.white.opacity(0.92) : Color.white.opacity(0.10),
+                .background(selected ? Self.selectedPurple : Color.white.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.92))
+                .foregroundStyle(Color.white.opacity(0.96))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -172,7 +185,7 @@ struct LiveChannelPanel: View {
             HStack(spacing: 12) {
                 Text(String(format: "%03d", number(for: channel)))
                     .font(.system(size: 16, weight: .medium, design: .monospaced))
-                    .foregroundStyle(isCurrent ? Color.black.opacity(0.7) : Color.white.opacity(0.75))
+                    .foregroundStyle(Color.white.opacity(0.75))
                     .frame(width: 40, alignment: .leading)
                 ChannelLogo(channel: channel, size: 36)
                 Text(channel.name)
@@ -184,9 +197,9 @@ struct LiveChannelPanel: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(isCurrent ? Color.white.opacity(0.92) : Color.white.opacity(0.10),
+            .background(isCurrent ? Self.selectedPurple : Color.white.opacity(0.14),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .foregroundStyle(isCurrent ? Color.black.opacity(0.85) : Color.white.opacity(0.92))
+            .foregroundStyle(Color.white.opacity(0.96))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(channel.name)
