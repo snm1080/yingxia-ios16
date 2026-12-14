@@ -1334,7 +1334,7 @@ struct LicensesView: View {
 }
 
 struct DiagnosticsView: View {
-    @AppStorage(MainThreadSampler.enabledKey) private var mainThreadSampler = true
+    @State private var mainThreadSampler = MainThreadSampler.isSessionEnabled
     @State private var entries: [LogEntry] = []
     @State private var level = "all"
     @State private var search = ""
@@ -1403,6 +1403,7 @@ struct DiagnosticsView: View {
             Text(L10n.text("Inspect plugin requests and errors.")).font(.system(size: 17)).foregroundStyle(.secondary)
             Toggle(L10n.text("Main-thread stack sampler"), isOn: $mainThreadSampler)
                 .font(.system(size: 15))
+                .appOnChange(of: mainThreadSampler) { _, on in MainThreadSampler.setSessionEnabled(on) }
         }
     }
     private var actions: some View {

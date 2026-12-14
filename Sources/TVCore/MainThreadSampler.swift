@@ -21,6 +21,21 @@ import Darwin
 /// toggle (enabledKey) turns it off.
 public enum MainThreadSampler {
     public static let enabledKey = "diagnostics.mainThreadSampler"
+    /// Build 101 crash fix: Sam's build 100 crashed on launch/playback
+    /// even after iPad restart and reinstall. The sampler is now
+    /// opt-in per app session only: default OFF, never auto-started,
+    /// and the toggle state is deliberately NOT persisted, so a
+    /// relaunch always starts with the sampler off. Suspending the
+    /// main thread at 25 Hz while the sampler thread itself allocates
+    /// (arrays, dladdr, demangle, UserDefaults) can deadlock against
+    /// locks the suspended main thread was holding (malloc arena,
+    /// ObjC runtime), freezing the app until the watchdog kills it.
+    nonisolated(unsafe) private static var sessionEnabled = false
+    public static var isSessionEnabled: Bool { lock.withLock { sessionEnabled } }
+    public static func setSessionEnabled(_ enabled: Bool) {
+        lock.withLock { sessionEnabled = enabled }
+        if enabled { ensureStarted() }
+    }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var timer: DispatchSourceTimer?
@@ -40,7 +55,7 @@ public enum MainThreadSampler {
     /// main mach thread and stack bounds, starts the timer once.
     public static func ensureStarted() {
         #if canImport(Darwin) && arch(arm64)
-        guard Thread.isMainThread else { return }
+        guard Thread.isMainThread, isSessionEnabled else { return }
         lock.withLock {
             if mainThread == 0 {
                 mainThread = pthread_mach_thread_np(pthread_self())
@@ -66,7 +81,7 @@ public enum MainThreadSampler {
     /// still shows up. Idle run-loop waits appear as leaves too, which
     /// bounds how much of mainCpuMs is real work.
     public static func consumeWindow() -> String {
-        ensureStarted()
+        if isSessionEnabled { ensureStarted() }
         return lock.withLock {
             defer {
                 samples = 0; failed = 0
@@ -91,8 +106,7 @@ public enum MainThreadSampler {
     /// 100's frames carried no sampler fields at all because CI linked
     /// a stale IOSPlaybackSession object from the cached DerivedData.
     private static func samplerStateLocked() -> String {
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: enabledKey) != nil, !defaults.bool(forKey: enabledKey) { return "off" }
+        if !sessionEnabled { return "off" }
         #if canImport(Darwin) && arch(arm64)
         if timer == nil { return "failed:notStarted" }
         if !everSampled { return "failed:\(lastFailure)" }
@@ -104,8 +118,7 @@ public enum MainThreadSampler {
 
     #if canImport(Darwin) && arch(arm64)
     private static func sample() {
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: enabledKey) != nil, !defaults.bool(forKey: enabledKey) { return }
+        guard isSessionEnabled else { return }
         let started = ProcessInfo.processInfo.systemUptime
         let (thread, low, high) = lock.withLock { (mainThread, stackLow, stackHigh) }
         guard thread != 0 else { lock.withLock { lastFailure = "noMainThread" }; return }
@@ -127,7 +140,10 @@ public enum MainThreadSampler {
             if state.__lr != 0 { addresses.append(strip(state.__lr)) }
             var fp = strip(state.__fp)
             var previous: UInt64 = 0
-            while addresses.count < 24, fp >= low, fp + 16 <= high, fp % 16 == 0, fp > previous {
+            // Never dereference below the suspended thread's sp: pages
+            // there may be unmapped even inside the stack bounds.
+            let sp = strip(state.__sp)
+            while addresses.count < 24, fp >= max(low, sp), fp + 16 <= high, fp % 16 == 0, fp > previous {
                 let frame = UnsafePointer<UInt64>(bitPattern: UInt(fp))
                 guard let frame else { break }
                 let next = strip(frame[0])
