@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "esbuild": "0.25.11",
+    "teleproto": "1.232.0"
+  }
+}

@@ -1,0 +1,22 @@
+* text=auto
+*.swift text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.pdf binary
+
+# Preserve the upstream license bytes used by SOURCE-MANIFEST.json.
+Vendor/NativeASR/licenses/cargs-LICENSE.txt -text whitespace=cr-at-eol
+
+# Preserve pinned model resources and third-party license hashes.
+*.pb binary
+*.mlmodel binary
+Runtime/NodeHost/vendor/telegram/LICENSES.txt -text whitespace=cr-at-eol

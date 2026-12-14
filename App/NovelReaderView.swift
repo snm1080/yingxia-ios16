@@ -1,0 +1,1604 @@
+import SwiftUI
+import Perception
+import TVCore
+#if os(iOS)
+import PhotosUI
+#endif
+
+// The reader follows Readest's page (github.com/readest/readest): pages that fit the screen exactly, justified text
+// with indented paragraphs, the chapter's title small in the top margin and how far the chapter goes at the foot,
+// named page colours, and one panel at the bottom with progress, contents, type and colour.
+
+/// One line of the scroll layout: a chapter's heading or a run of its text.
+struct NovelLine: Identifiable, Hashable {
+    let id: String
+    let chapter: Int
+    /// The line's place in its chapter, for saving how far reading got.
+    let offset: Int
+    let text: String
+    let heading: Bool
+    /// The rest of a long paragraph cut into pieces: no indent, no gap above.
+    let continued: Bool
+}
+
+/// Where reading is in the page layout: a chapter and the first character on screen.
+struct NovelPlace: Hashable {
+    var chapter: Int
+    var location: Int
+}
+
+/// What a set of pages was laid out for; a change sets the chapters again.
+struct NovelPageKey: Equatable {
+    var style: NovelTypeStyle
+    var width: Double
+    var height: Double
+    var columns: Int
+}
+
+/// The reader's state: the chapters fetched, where reading is, and the neighbours fetched ahead.
+@MainActor @Perceptible final class NovelReaderModel {
+    let book: NovelBook
+    let chapters: [NovelChapter]
+    private let volumeIndices: [Int]
+    /// Chapter texts fetched so far, the ones near the reader kept, in the script the reader picked.
+    private(set) var contents: [Int: NovelContent] = [:]
+    /// The same chapters as the source sent them, to convert again when the script changes (#1007).
+    @PerceptionIgnored private var fetched: [Int: NovelContent] = [:]
+    /// Chapter titles in the picked script, made on first use; the chapters themselves keep the source's titles,
+    /// which finding a chapter in another source matches on.
+    @PerceptionIgnored private var displayTitles: (script: NovelScript, titles: [String])?
+    private(set) var failure: String?
+    private(set) var nextFailure: String?
+    /// A neighbouring chapter being fetched for a page turn.
+    private(set) var fetching: Int?
+    /// Why a chapter the reader stands on couldn't be fetched again.
+    private(set) var missing: [Int: String] = [:]
+
+    // Page layout.
+    private(set) var place: NovelPlace?
+    @PerceptionIgnored private var paged: [Int: NovelPages] = [:]
+    @PerceptionIgnored private var pagedKey: NovelPageKey?
+
+    // Scroll layout: the chapters shown one after another; reading on appends the next one.
+    private(set) var lines: [NovelLine] = []
+    private(set) var loaded: [Int] = []
+    private var counts: [Int: Int] = [:]
+    private(set) var loadingNext = false
+    /// The line at the top of the screen.
+    var anchor: String?
+    /// Programmatic movement is independent of scroll observation, preventing feedback jumps.
+    var scrollRequest = UUID()
+    /// Heights measured as lines draw, for turning a screen at a time; not observed.
+    @PerceptionIgnored var heights: [String: CGFloat] = [:]
+    @PerceptionIgnored private var saved = Date.distantPast
+    @PerceptionIgnored private var pendingLoads: [UUID: Task<NovelContent, Error>] = [:]
+    @PerceptionIgnored private var neighbourTasks: [Task<Void, Never>] = []
+    @PerceptionIgnored private var closed = false
+    @PerceptionIgnored private let migrationGeneration = NovelStore.shared.migrationGeneration
+    @PerceptionIgnored private var openRequest = UUID()
+
+    func close() {
+        save(force: true)
+        openRequest = UUID()
+        closed = true
+        for task in pendingLoads.values { task.cancel() }
+        for task in neighbourTasks { task.cancel() }
+        pendingLoads.removeAll(); neighbourTasks.removeAll()
+    }
+
+    init(_ reading: NovelReading) {
+        book = reading.book
+        chapters = reading.chapters
+        volumeIndices = reading.chapters.filter(\.isVolume).map(\.index)
+    }
+
+    private var pagesLayout: Bool { NovelStore.shared.pageTurn == .pages }
+    var currentChapter: Int { pagesLayout ? (place?.chapter ?? 0) : scrollChapter }
+    private var scrollChapter: Int {
+        guard let anchor, let line = lines.first(where: { $0.id == anchor }) else { return loaded.first ?? place?.chapter ?? 0 }
+        return line.chapter
+    }
+    var currentTitle: String { title(of: currentChapter) }
+    /// A chapter's title as the reader shows it, in the picked script.
+    func title(of index: Int) -> String {
+        guard chapters.indices.contains(index) else { return "" }
+        let script = NovelStore.shared.script
+        guard script != .original else { return chapters[index].title }
+        if displayTitles?.script != script { displayTitles = (script, script.convert(chapters.map(\.title))) }
+        return displayTitles?.titles[index] ?? chapters[index].title
+    }
+    /// The chapters with their titles in the picked script, for the table of contents.
+    var displayChapters: [NovelChapter] {
+        guard NovelStore.shared.script != .original else { return chapters }
+        return chapters.map { chapter in
+            var shown = chapter
+            shown.title = title(of: chapter.index)
+            return shown
+        }
+    }
+    var readable: [NovelChapter] { chapters.filter { !$0.isVolume } }
+    func previous(_ index: Int) -> Int? { chapters[..<min(index, chapters.count)].last { !$0.isVolume }?.index }
+    func next(_ index: Int) -> Int? { index + 1 < chapters.count ? chapters[(index + 1)...].first { !$0.isVolume }?.index : nil }
+    /// The current chapter's place among the readable ones, from 0.
+    var readableIndex: Int { readable.firstIndex { $0.index == currentChapter } ?? 0 }
+    /// "12 / 340", counting chapters only.
+    var progressText: String {
+        let count = readable.count, index = readableIndex
+        guard count > 0 else { return "" }
+        var position = 0.0
+        if pagesLayout, let place, let content = contents[place.chapter] {
+            position = Double(place.location) / Double(max(1, NovelTypeStyle.length(content)))
+        } else if let anchor, let line = lines.first(where: { $0.id == anchor }) {
+            position = Double(line.offset) / Double(max(1, counts[line.chapter] ?? 1))
+        }
+        let percent = NovelLibrary.ShelfBook.percent(index: index, count: count, position: position)
+        return "\(percent)% · \(index + 1) / \(count)"
+    }
+
+    // MARK: Fetching
+
+    func load(_ index: Int) async throws -> NovelContent {
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        if let content = contents[index] { return content }
+        guard !closed else { throw CancellationError() }
+        let request = UUID()
+        let book = self.book, chapters = self.chapters
+        let task = Task { try await NovelBooks.shared.content(book, chapters: chapters, index: index) }
+        pendingLoads[request] = task
+        defer { pendingLoads[request] = nil }
+        let source = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        fetched[index] = source
+        let content = NovelStore.shared.script.convert(source)
+        contents[index] = content
+        // Keep the chapters around the reader and around the one just loaded; drop the far ones. (Measuring from the
+        // reader alone dropped a chapter opened far away, e.g. from the slider, the moment it arrived: the reader then
+        // waited for it forever.)
+        let anchors = [currentChapter, index]
+        func distance(_ chapter: Int) -> Int { anchors.map { abs($0 - chapter) }.min() ?? 0 }
+        while contents.count > 8, let far = contents.keys.filter({ distance($0) > 1 }).max(by: { distance($0) < distance($1) }) {
+            contents[far] = nil; paged[far] = nil; fetched[far] = nil
+        }
+        return content
+    }
+
+    /// Shows the chapters already fetched in the newly picked script (#1007): pages are set again and the scroll
+    /// layout's lines made again, keeping the line at the top. Called as the choice changes, before the next frame.
+    func reconvert() {
+        let script = NovelStore.shared.script
+        for (index, source) in fetched { contents[index] = script.convert(source) }
+        paged = [:]; pagedKey = nil
+        guard !loaded.isEmpty else { return }
+        var rebuilt: [NovelLine] = []
+        for chapter in loaded {
+            guard let content = contents[chapter] else { continue }
+            let made = Self.lines(content, chapter: chapter)
+            rebuilt += made; counts[chapter] = made.count
+        }
+        lines = rebuilt
+        if let anchor, !rebuilt.contains(where: { $0.id == anchor }) { self.anchor = rebuilt.first?.id }
+    }
+
+    /// Fetches the chapter the reader stands on when its text is gone, so a page never waits on nothing.
+    func refetch(_ chapter: Int) async {
+        guard contents[chapter] == nil else { return }
+        missing[chapter] = nil
+        do { _ = try await load(chapter) }
+        catch is CancellationError {}
+        catch { missing[chapter] = error.novelMessage }
+    }
+
+    /// Opens a chapter on its own, at `position` (0–1) of it.
+    func open(_ index: Int, position: Double = 0) async {
+        guard !closed, !chapters.isEmpty else { return }
+        let request = UUID()
+        openRequest = request
+        var index = min(max(0, index), chapters.count - 1)
+        if chapters[index].isVolume, let next = next(index) { index = next }
+        failure = nil; nextFailure = nil
+        do {
+            let content = try await load(index)
+            try Task.checkCancellation()
+            guard !closed, openRequest == request else { return }
+            let length = NovelTypeStyle.length(content)
+            place = NovelPlace(chapter: index, location: position > 0 ? Int(Double(length) * min(1, position)) : 0)
+            let made = Self.lines(content, chapter: index)
+            lines = made; loaded = [index]; counts = [index: made.count]
+            let target = min(made.count - 1, max(0, Int((Double(made.count) * position).rounded(.down))))
+            anchor = position > 0 ? made[target].id : made.first?.id
+            scrollRequest = UUID()
+            save(force: true)
+            fetchNeighbours(of: index)
+        } catch is CancellationError {
+        } catch {
+            guard !closed, !Task.isCancelled, openRequest == request else { return }
+            failure = error.novelMessage
+        }
+    }
+
+    private func fetchNeighbours(of index: Int) {
+        guard !closed else { return }
+        for task in neighbourTasks { task.cancel() }
+        neighbourTasks.removeAll()
+        for neighbour in [next(index), previous(index)].compactMap({ $0 }) where contents[neighbour] == nil {
+            neighbourTasks.append(Task { _ = try? await load(neighbour) })
+        }
+        neighbourTasks.append(Task { await NovelBooks.shared.prefetch(book, chapters: chapters, after: index) })
+    }
+
+    // MARK: Pages
+
+    /// A chapter laid out for `key`, set on first use and kept while the key holds.
+    func pages(_ chapter: Int, _ key: NovelPageKey) -> NovelPages? {
+        if key != pagedKey { paged = [:]; pagedKey = key }
+        if let pages = paged[chapter] { return pages }
+        guard let content = contents[chapter] else { return nil }
+        let pages = NovelPages(chapter: chapter, text: key.style.text(content), column: CGSize(width: key.width, height: key.height), columns: key.columns)
+        paged[chapter] = pages
+        return pages
+    }
+
+    /// The place one screen on or back; nil at the book's ends, or while the neighbouring chapter isn't fetched.
+    func step(from place: NovelPlace, forward: Bool, key: NovelPageKey) -> NovelPlace? {
+        guard let pages = pages(place.chapter, key) else { return nil }
+        let spread = pages.spread(containing: place.location)
+        if forward {
+            if spread + 1 < pages.spreadCount { return NovelPlace(chapter: place.chapter, location: pages.location(ofSpread: spread + 1)) }
+            guard let next = next(place.chapter), contents[next] != nil else { return nil }
+            return NovelPlace(chapter: next, location: 0)
+        } else {
+            if spread > 0 { return NovelPlace(chapter: place.chapter, location: pages.location(ofSpread: spread - 1)) }
+            guard let previous = previous(place.chapter), let before = self.pages(previous, key) else { return nil }
+            return NovelPlace(chapter: previous, location: before.location(ofSpread: before.spreadCount - 1))
+        }
+    }
+
+    /// Fetches the chapter a page turn needs; true once it is there.
+    func fetchNeighbour(of place: NovelPlace, forward: Bool) async -> Bool {
+        guard fetching == nil, let index = forward ? next(place.chapter) : previous(place.chapter) else { return false }
+        fetching = index; nextFailure = nil
+        defer { fetching = nil }
+        do { _ = try await load(index); return true } catch is CancellationError { return false } catch {
+            nextFailure = error.novelMessage
+            return false
+        }
+    }
+
+    func move(to place: NovelPlace) {
+        let chapterChanged = place.chapter != self.place?.chapter
+        self.place = place
+        // Saving touches the shelf, which redraws the book page under the reader: at most every 2 s while turning.
+        save(force: chapterChanged)
+        if chapterChanged { fetchNeighbours(of: place.chapter) }
+    }
+
+    /// Moves between the page and scroll layouts, keeping the place.
+    func switchLayout(to turn: NovelPageTurn) {
+        switch turn {
+        case .pages:
+            let chapter = scrollChapter
+            guard let content = contents[chapter] else { return }
+            var fraction = 0.0
+            if let anchor, let line = lines.first(where: { $0.id == anchor }) { fraction = Double(line.offset) / Double(max(1, counts[chapter] ?? 1)) }
+            place = NovelPlace(chapter: chapter, location: Int(Double(NovelTypeStyle.length(content)) * fraction))
+        case .scroll:
+            guard let place, let content = contents[place.chapter] else { return }
+            let fraction = Double(place.location) / Double(max(1, NovelTypeStyle.length(content)))
+            Task { await open(place.chapter, position: fraction) }
+        }
+    }
+
+    // MARK: Scroll layout
+
+    /// Appends the chapter after the last one shown.
+    func loadNext() async {
+        guard !loadingNext, let last = loaded.last, let index = next(last) else { return }
+        loadingNext = true; nextFailure = nil
+        defer { loadingNext = false }
+        do {
+            let content = try await load(index)
+            guard loaded.last == last else { return }
+            let made = Self.lines(content, chapter: index)
+            lines += made; loaded.append(index); counts[index] = made.count
+            // Far behind the reader: drop the oldest chapters so the column stays light.
+            if loaded.count > 4, let first = loaded.first {
+                lines.removeAll { $0.chapter == first }; loaded.removeFirst(); counts[first] = nil
+            }
+            fetchNeighbours(of: index)
+        } catch is CancellationError {
+        } catch {
+            nextFailure = error.novelMessage
+        }
+    }
+
+    var hasNext: Bool { loaded.last.flatMap(next) != nil }
+
+    /// Called as the top line changes: saves the place now and then, and reads on near a chapter's end.
+    func moved() {
+        guard let anchor, let at = lines.firstIndex(where: { $0.id == anchor }) else { return }
+        if lines.count - at < 40, hasNext { Task { await loadNext() } }
+        save()
+    }
+
+    func save(force: Bool = false) {
+        guard !closed, NovelStore.shared.accepts(migrationGeneration) else { return }
+        guard force || Date().timeIntervalSince(saved) > 2 else { return }
+        if pagesLayout {
+            guard let place, chapters.indices.contains(place.chapter), let content = contents[place.chapter] else { return }
+            saved = Date()
+            let length = max(1, NovelTypeStyle.length(content))
+            NovelStore.shared.record(book, chapter: chapters[place.chapter], count: chapters.count, position: Double(place.location) / Double(length), volumeIndices: volumeIndices)
+        } else {
+            guard let anchor, let line = lines.first(where: { $0.id == anchor }), chapters.indices.contains(line.chapter) else { return }
+            saved = Date()
+            let count = max(1, counts[line.chapter] ?? 1)
+            NovelStore.shared.record(book, chapter: chapters[line.chapter], count: chapters.count, position: Double(line.offset) / Double(count), volumeIndices: volumeIndices)
+        }
+    }
+
+    // MARK: Bookmarks (#1452)
+
+    /// Where reading is: the chapter, how far into it (0–1) and the words there. Nil before a chapter is shown.
+    var here: (chapter: Int, position: Double, excerpt: String)? {
+        if pagesLayout {
+            guard let place, chapters.indices.contains(place.chapter), let content = contents[place.chapter] else { return nil }
+            let body = NovelTypeStyle.paragraphs(content).joined(separator: "\n") as NSString
+            let start = min(body.length, max(0, place.location - (NovelTypeStyle.length(content) - body.length)))
+            let words = body.substring(with: NSRange(location: start, length: min(120, body.length - start)))
+            return (place.chapter, Double(place.location) / Double(max(1, NovelTypeStyle.length(content))), Self.excerpt(words))
+        }
+        guard let anchor, let at = lines.firstIndex(where: { $0.id == anchor }), chapters.indices.contains(lines[at].chapter) else { return nil }
+        let line = lines[at]
+        // A heading says nothing of the place: the first words under it.
+        let words = line.heading ? lines[(at + 1)...].first { !$0.heading && $0.chapter == line.chapter }?.text ?? line.text : line.text
+        return (line.chapter, Double(line.offset) / Double(max(1, counts[line.chapter] ?? 1)), Self.excerpt(words))
+    }
+
+    static func excerpt(_ text: String) -> String {
+        String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(60))
+    }
+
+    /// A bookmark on the screen being read, if any: inside the page shown, or on the top line or two of the column.
+    func bookmark(among bookmarks: [NovelBookmark], key: NovelPageKey?) -> NovelBookmark? {
+        guard let here else { return nil }
+        let candidates = bookmarks.filter { $0.chapterIndex == here.chapter }
+        guard !candidates.isEmpty else { return nil }
+        if pagesLayout {
+            guard let place, let key, let pages = pages(place.chapter, key), let content = contents[place.chapter] else { return nil }
+            let spread = pages.spread(containing: place.location), length = Double(max(1, NovelTypeStyle.length(content)))
+            let start = pages.location(ofSpread: spread), end = spread + 1 < pages.spreadCount ? pages.location(ofSpread: spread + 1) : Int.max
+            return candidates.first { (start..<end).contains(Int(($0.position * length).rounded())) }
+        }
+        let count = Double(max(1, counts[here.chapter] ?? 1))
+        let top = Int((here.position * count).rounded())
+        return candidates.first { abs(Int(($0.position * count).rounded()) - top) <= 1 }
+    }
+
+    /// The line one screen further on (`forward`) or back from the top line, from the heights measured so far.
+    func turn(forward: Bool, viewport: CGFloat, lineHeight: CGFloat) -> String? {
+        guard let anchor, let at = lines.firstIndex(where: { $0.id == anchor }) else { return lines.first?.id }
+        let room = max(lineHeight * 2, viewport - lineHeight * 1.5)
+        if forward {
+            var used: CGFloat = 0, index = at
+            while index < lines.count {
+                let height = heights[lines[index].id] ?? lineHeight * 2
+                if used + height > room { break }
+                used += height; index += 1
+            }
+            // The line cut by the screen's foot starts the next screen; a line taller than a screen is passed whole.
+            return lines[min(lines.count - 1, max(at + 1, index))].id
+        } else {
+            var used: CGFloat = 0, index = at
+            while index > 0 {
+                let height = heights[lines[index - 1].id] ?? lineHeight * 2
+                if used + height > room { break }
+                used += height; index -= 1
+            }
+            return lines[max(0, min(at - 1, index))].id
+        }
+    }
+
+    /// A chapter as lines: its heading, then its paragraphs, long ones cut at sentence ends so a screen turn never skips
+    /// text inside one.
+    static func lines(_ content: NovelContent, chapter: Int) -> [NovelLine] {
+        var lines = [NovelLine(id: "\(chapter)-h", chapter: chapter, offset: 0, text: content.title, heading: true, continued: false)]
+        for paragraph in NovelTypeStyle.paragraphs(content) {
+            for (piece, text) in pieces(paragraph).enumerated() {
+                lines.append(NovelLine(id: "\(chapter)-\(lines.count)", chapter: chapter, offset: lines.count, text: text, heading: false, continued: piece > 0))
+            }
+        }
+        return lines
+    }
+
+    static func pieces(_ paragraph: String, limit: Int = 160) -> [String] {
+        guard paragraph.count > limit * 2 else { return [paragraph] }
+        var pieces: [String] = [], current = ""
+        for character in paragraph {
+            current.append(character)
+            if current.count >= limit, "。！？!?…”」.;；".contains(character) { pieces.append(current); current = "" }
+        }
+        if !current.isEmpty {
+            if current.count < limit / 3, !pieces.isEmpty { pieces[pieces.count - 1] += current } else { pieces.append(current) }
+        }
+        return pieces
+    }
+}
+
+/// The page's measurements: the text columns inside the margins and the bands above and below them.
+private struct NovelPageFrame {
+    var size: CGSize
+    var top: CGFloat
+    var bottom: CGFloat
+    var side: CGFloat
+    var columns: Int
+    var columnWidth: CGFloat
+    var gap: CGFloat
+    var height: CGFloat
+    var band: CGFloat
+    /// Where the running head and the page count sit: in the bands at the screen's edges, whatever the margins.
+    var headY: CGFloat
+    var footY: CGFloat
+
+    init(size: CGSize, insets: EdgeInsets, margin: CGFloat, vertical: CGFloat = 0) {
+        self.size = size
+        #if os(tvOS)
+        band = 90
+        #elseif os(macOS)
+        band = 52
+        #else
+        band = 34
+        #endif
+        top = insets.top + band + vertical
+        bottom = insets.bottom + band + vertical
+        headY = insets.top + band / 2
+        footY = size.height - insets.bottom - band / 2
+        side = margin + max(insets.leading, insets.trailing)
+        let width = max(100, size.width - side * 2)
+        // Two columns where a line would otherwise run too long to read comfortably.
+        columns = width > 1000 ? 2 : 1
+        gap = columns > 1 ? max(56, margin * 1.5) : 0
+        columnWidth = floor((width - gap * CGFloat(columns - 1)) / CGFloat(columns))
+        height = max(100, floor(size.height - top - bottom))
+    }
+}
+
+/// The reader. In the page layout a swipe, or a tap at either side, turns the page; the middle shows the controls.
+/// The scroll layout is one column of chapters read on downwards.
+struct NovelReaderView: View {
+    @State private var model: NovelReaderModel
+    @State private var store = NovelStore.shared
+    @State private var fonts = NovelFonts.shared
+    @State private var chrome = true
+    @State private var panel: Panel?
+    @State private var showContents = false
+    @State private var showsSources = false
+    /// The contents sheet's tab: it opens on the one used last.
+    @State private var contentsShowsBookmarks = false
+    /// While another source's copy loads (#1450), and why it couldn't.
+    @State private var switching = false
+    @State private var switchFailure: String?
+    @State private var switchTask: Task<Void, Never>?
+    @State private var switchID: UUID?
+    @State private var switchingModel: NovelReaderModel?
+    @State private var readerClosed = false
+    @State private var viewport: CGFloat = 600
+    // Page turning.
+    @State private var drag: CGFloat = 0
+    @State private var turning = false
+    @State private var pageKey: NovelPageKey?
+    @State private var pageWidth: CGFloat = 400
+    /// The chapter slider's value while it is dragged.
+    @State private var scrub: Double?
+    #if os(iOS)
+    /// Taps and keys turning the curled page.
+    @State private var curlRequest = NovelCurlRequest()
+    /// The picture being picked for the background (#1265).
+    @State private var pickedPhoto: PhotosPickerItem?
+    #elseif os(macOS)
+    @State private var picksBackground = false
+    #endif
+    @State private var backgroundFailed = false
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    #if os(macOS)
+    @Environment(Store.self) private var appStore
+    #endif
+    #if os(tvOS)
+    @FocusState private var textFocused: Bool
+    /// The control the remote is on while the controls show: Contents when they come up, or the page's text had focus
+    /// and nothing took it over.
+    @FocusState private var controlFocus: String?
+    #endif
+    private let start: NovelReading
+
+    enum Panel { case text, theme }
+
+    init(reading: NovelReading) {
+        start = reading
+        _model = State(initialValue: NovelReaderModel(reading))
+    }
+
+    private var dark: Bool { store.appearance.isDark(scheme == .dark) }
+    private var colors: (background: Color, text: Color) { store.theme.colors(dark: dark) }
+    private var style: NovelTypeStyle {
+        NovelTypeStyle(fontSize: store.fontSize, lineHeight: store.lineHeight, font: store.font, text: colors.text, fontsReady: fonts.generation,
+                       paragraphSpacing: store.paragraphSpacing, script: store.script)
+    }
+    private var lineHeight: CGFloat { store.fontSize * store.lineHeight }
+    #if os(tvOS)
+    private let chromeFont: CGFloat = 22
+    #else
+    private let chromeFont: CGFloat = 12
+    #endif
+
+    var body: some View {
+        WithPerceptionTracking {
+        ZStack {
+            pageBackground.ignoresSafeArea()
+            if model.place != nil || !model.lines.isEmpty {
+                if store.pageTurn == .pages { pager } else { column }
+            } else if let failure = model.failure {
+                ErrorStateCard(title: L10n.text("Unable to Load"), message: failure, details: "",
+                           retry: { Task { await model.open(model.currentChapter) } }, goBack: { close() }, backTitle: L10n.text("Close"))
+                    .padding()
+            } else {
+                ProgressView().controlSize(.large)
+            }
+            if chrome { controls.transition(.opacity) }
+        }
+        .foregroundStyle(colors.text)
+        .environment(\.colorScheme, dark ? .dark : .light)
+        #if os(iOS)
+        .statusBarHidden(!chrome)
+        .persistentSystemOverlays(chrome ? .automatic : .hidden)
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        #endif
+        #if os(macOS)
+        .toolbar(.hidden, for: .windowToolbar)
+        .navigationBarBackButtonHidden()
+        .onAppear { appStore.hidesSidebar = true }
+        .onDisappear { appStore.hidesSidebar = false }
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.downArrow, .space, .pageDown, .rightArrow]) { _ in turn(forward: true); return .handled }
+        .onKeyPress(keys: [.upArrow, .pageUp, .leftArrow]) { _ in turn(forward: false); return .handled }
+        .onKeyPress(.escape) { close(); return .handled }
+        #endif
+        #if os(tvOS)
+        .onExitCommand {
+            if panel != nil { withAnimation(.appSmooth) { panel = nil } } else if chrome { close() } else { withAnimation(.appSmooth) { chrome = true } }
+        }
+        .appOnChange(of: chrome, initial: true) { _, shown in
+            guard shown else { return }
+            Task { try? await Task.sleep(for: .milliseconds(80)); controlFocus = "contents" }
+        }
+        #endif
+        .sheet(isPresented: $showContents) {
+            NovelReaderContents(model: model, colors: colors, dark: dark, showsBookmarks: $contentsShowsBookmarks) { index, position in
+                showContents = false
+                Task { await model.open(index, position: position) }
+            }
+        }
+        .sheet(isPresented: $showsSources) {
+            NavigationStack {
+                NovelSourcePicker(book: model.book, alternatives: []) { other in switchSource(to: other) }
+                    #if !os(tvOS)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { showsSources = false } } }
+                    #endif
+            }
+            #if os(macOS)
+            .frame(minWidth: 460, minHeight: 520)
+            #endif
+        }
+        .appOnChange(of: store.migrationGeneration) { _, _ in close() }
+        .appOnChange(of: store.pageTurn) { _, turn in model.switchLayout(to: turn) }
+        .appOnChange(of: store.font) { _, font in fonts.prepare(font) }
+        .task { await store.loadBackground() }
+        .task {
+            fonts.prepare(store.font)
+            await model.open(start.chapter, position: start.position)
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation(.appSmooth) { chrome = false }
+        }
+        .onDisappear { stopReading() }
+    
+        }
+    }
+
+    // MARK: Pages
+
+    private var pager: some View {
+        // The outer reader keeps to the safe area only to learn its insets; the page itself runs edge to edge, with its
+        // text and bands inside them (clear of the Dynamic Island and the home indicator).
+        GeometryReader { safe in WithPerceptionTracking {
+            pagerBody(insets: safe.safeAreaInsets)
+         } }
+    }
+
+    private func pagerBody(insets: EdgeInsets) -> some View {
+        GeometryReader { geometry in WithPerceptionTracking {
+            let frame = NovelPageFrame(size: geometry.size, insets: insets, margin: store.margin, vertical: store.verticalMargin)
+            let key = NovelPageKey(style: style, width: frame.columnWidth, height: frame.height, columns: frame.columns)
+            ZStack(alignment: .topLeading) {
+                if let place = model.place {
+                    #if os(iOS)
+                    if store.curl {
+                        curlPager(place, frame: frame, key: key)
+                    } else {
+                        slidingPages(place, frame: frame, key: key, width: geometry.size.width)
+                    }
+                    #else
+                    slidingPages(place, frame: frame, key: key, width: geometry.size.width)
+                    #endif
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .clipped()
+            .contentShape(Rectangle())
+            #if os(iOS)
+            // With the curl, UIKit's page curl takes the finger.
+            .gesture(swipe(width: geometry.size.width), including: store.curl ? .subviews : .all)
+            #endif
+            #if !os(tvOS)
+            .onTapGesture { location in tap(location, size: geometry.size) }
+            #endif
+            .appOnChange(of: key, initial: true) { _, key in pageKey = key }
+            .appOnChange(of: geometry.size.width, initial: true) { _, width in pageWidth = width }
+         } }
+        .ignoresSafeArea()
+        #if os(tvOS)
+        .focusable(!chrome)
+        .focused($textFocused)
+        .focusEffectDisabled()
+        .onMoveCommand { direction in
+            switch direction {
+            case .right, .down: turn(forward: true)
+            case .left, .up: turn(forward: false)
+            default: break
+            }
+        }
+        .onPlayPauseCommand { withAnimation(.appSmooth) { chrome.toggle() } }
+        .onTapGesture { withAnimation(.appSmooth) { chrome.toggle() } }
+        .appOnChange(of: chrome) { _, shown in if !shown { textFocused = true } }
+        #endif
+    }
+
+    /// Identified by place, so when a turn ends the page already drawn underneath simply becomes the current one:
+    /// nothing is drawn again, nothing flickers.
+    @ViewBuilder private func slidingPages(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey, width: CGFloat) -> some View {
+        ForEach(layers(place, key: key, width: width), id: \.place) { layer in WithPerceptionTracking {
+            page(layer.place, frame: frame, key: key)
+                .transition(.identity)
+                .accessibilityHidden(layer.place != place)
+                .allowsHitTesting(layer.place == place)
+                .overlay(alignment: .trailing) { edgeShade(layer.shade) }
+                .offset(x: layer.offset)
+                .zIndex(layer.z)
+         } }
+    }
+
+    #if os(iOS)
+    private func curlPager(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey) -> some View {
+        // Hosted pages don't inherit the reader's environment: they get its text colour and appearance here.
+        let colors = colors, dark = dark, readingModel = model
+        return NovelCurlPager(owner: ObjectIdentifier(readingModel), place: place, key: key, size: frame.size, request: curlRequest,
+                              step: { model.step(from: $0, forward: $1, key: key) },
+                              page: { place in AnyView(WithPerceptionTracking {
+                                  page(place, frame: frame, key: key).foregroundStyle(colors.text)
+                                      .environment(\.colorScheme, dark ? .dark : .light)
+                              }) },
+                              moved: {
+                                  // State can switch before updateUIViewController receives the new parent value.
+                                  guard !readerClosed, model === readingModel else { return }
+                                  readingModel.move(to: $0)
+                              },
+                              blocked: { place, forward in Task { _ = await model.fetchNeighbour(of: place, forward: forward) } })
+    }
+    #endif
+
+    private struct PageLayer {
+        let place: NovelPlace
+        let offset: CGFloat
+        let z: Double
+        /// How strong the lifted page's shadow is, 0 when it lies flat.
+        let shade: Double
+    }
+
+    /// Keep both neighbours mounted before a finger or tap starts the transition. Creating the next TextKit view
+    /// inside that transaction can leave its backing layer blank (or fade it in) until the current page has gone.
+    /// The next page waits underneath; the previous page is already laid out just beyond the left edge.
+    private func layers(_ place: NovelPlace, key: NovelPageKey, width: CGFloat) -> [PageLayer] {
+        let next = model.step(from: place, forward: true, key: key)
+        let previous = model.step(from: place, forward: false, key: key)
+        var result: [PageLayer] = []
+        if let next { result.append(PageLayer(place: next, offset: 0, z: 0, shade: 0)) }
+        let offset = drag > 0 && previous != nil ? 0 : drag
+        let shade = drag < 0 && next != nil ? max(0, min(1, 1 + drag / max(1, width))) : 0
+        result.append(PageLayer(place: place, offset: offset, z: 1, shade: shade))
+        if let previous {
+            result.append(PageLayer(place: previous, offset: max(0, drag) - width, z: 2, shade: drag > 0 ? 1 : 0))
+        }
+        return result
+    }
+
+    /// The shadow a lifted page casts on the one beneath: a gradient strip past its edge, cheaper than a view shadow.
+    /// Always there, its opacity animated with the page: removing it mid-turn left it fading where it had been.
+    private func edgeShade(_ shade: Double) -> some View {
+        LinearGradient(colors: [.black.opacity(dark ? 0.5 : 0.16), .black.opacity(0)], startPoint: .leading, endPoint: .trailing)
+            .frame(width: 22)
+            .offset(x: 22)
+            .opacity(shade)
+            .allowsHitTesting(false)
+    }
+
+    /// One screen: the columns, the chapter's title above them and how far the chapter goes below.
+    @ViewBuilder private func page(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey) -> some View {
+        ZStack(alignment: .topLeading) {
+            pageBackground
+            if let pages = model.pages(place.chapter, key) {
+                let spread = pages.spread(containing: place.location)
+                ForEach(0..<frame.columns, id: \.self) { column in WithPerceptionTracking {
+                    let index = spread * frame.columns + column
+                    if pages.hasColumn(index) {
+                        NovelColumn(pages: pages, index: index)
+                            .frame(width: frame.columnWidth, height: frame.height)
+                            .offset(x: frame.side + CGFloat(column) * (frame.columnWidth + frame.gap), y: frame.top)
+                    }
+                 } }
+                // The running head stays off a chapter's first page, where its title is printed large.
+                if spread > 0 {
+                    Text(model.title(of: place.chapter))
+                        .font(.system(size: chromeFont, weight: .light))
+                        .lineLimit(1)
+                        .opacity(chrome ? 0 : 0.6)
+                        .frame(width: frame.size.width - frame.side * 2)
+                        .position(x: frame.size.width / 2, y: frame.headY)
+                }
+                HStack(spacing: 12) {
+                    Text(remaining(pages.spreadCount - spread - 1))
+                    Spacer(minLength: 8)
+                    if model.fetching != nil { ProgressView().controlSize(.mini) }
+                    Text("\(spread + 1) / \(pages.spreadCount)")
+                }
+                .font(.system(size: chromeFont, weight: .light).monospacedDigit())
+                .lineLimit(1)
+                .opacity(chrome ? 0 : 0.6)
+                .frame(width: frame.size.width - frame.side * 2)
+                .position(x: frame.size.width / 2, y: frame.footY)
+            } else if let failure = model.missing[place.chapter] {
+                VStack(spacing: 14) {
+                    Text(failure).font(.footnote).multilineTextAlignment(.center).opacity(0.7)
+                    Button(L10n.text("Retry")) { Task { await model.refetch(place.chapter) } }
+                        .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, frame.side)
+                .frame(width: frame.size.width)
+                .position(x: frame.size.width / 2, y: frame.size.height / 2)
+            } else {
+                ProgressView().position(x: frame.size.width / 2, y: frame.size.height / 2)
+                    .task(id: place.chapter) { await model.refetch(place.chapter) }
+            }
+        }
+        .frame(width: frame.size.width, height: frame.size.height, alignment: .topLeading)
+    }
+
+    /// The page colour, with the picked picture showing through it (#1265). The picture fills the page without
+    /// sizing it, and is decoded once, so turning draws nothing new.
+    private var pageBackground: some View {
+        colors.background.overlay {
+            if let image = store.backgroundImage {
+                Image(decorative: image, scale: 1).resizable().scaledToFill().opacity(store.backgroundOpacity)
+            }
+        }
+        .clipped()
+    }
+
+    private func remaining(_ pages: Int) -> String {
+        pages <= 0 ? L10n.text("Last page in chapter") : pages == 1 ? L10n.text("1 page left in chapter") : L10n.text("%d pages left in chapter", pages)
+    }
+
+    #if os(iOS)
+    private func swipe(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { value in
+                guard !turning, let place = model.place, let key = pageKey else { return }
+                let dx = value.translation.width
+                // Past the book's ends, or before the next chapter arrives, the page only gives a little.
+                let open = model.step(from: place, forward: dx < 0, key: key) != nil
+                drag = open ? dx : dx * 0.25
+            }
+            .onEnded { value in
+                guard !turning else { return }
+                let travel = value.predictedEndTranslation.width
+                if travel < -width * 0.3 { turn(forward: true) }
+                else if travel > width * 0.3 { turn(forward: false) }
+                else { withAnimation(.appSmooth(duration: 0.25)) { drag = 0 } }
+            }
+    }
+    #endif
+
+    // MARK: Turning
+
+    private func tap(_ location: CGPoint, size: CGSize) {
+        if panel != nil { withAnimation(.appSmooth) { panel = nil }; return }
+        if chrome { withAnimation(.appSmooth) { chrome = false }; return }
+        if store.pageTurn == .pages {
+            if location.x < size.width * 0.3 { turn(forward: false) }
+            else if location.x > size.width * 0.7 { turn(forward: true) }
+            else { withAnimation(.appSmooth(duration: 0.2)) { chrome = true } }
+        } else {
+            if location.y < size.height * 0.3 { turn(forward: false) }
+            else if location.y > size.height * 0.7 { turn(forward: true) }
+            else { withAnimation(.appSmooth(duration: 0.2)) { chrome = true } }
+        }
+    }
+
+    private func turn(forward: Bool) {
+        if store.pageTurn == .scroll {
+            guard let target = model.turn(forward: forward, viewport: viewport, lineHeight: lineHeight) else { return }
+            withAnimation(.easeInOut(duration: 0.28)) { model.anchor = target; model.scrollRequest = UUID() }
+            return
+        }
+        guard !turning, let place = model.place, let key = pageKey else { return }
+        guard let target = model.step(from: place, forward: forward, key: key) else {
+            withAnimation(.appSmooth(duration: 0.25)) { drag = 0 }
+            Task { if await model.fetchNeighbour(of: place, forward: forward), model.place == place { turn(forward: forward) } }
+            return
+        }
+        #if os(iOS)
+        if store.curl { curlRequest = NovelCurlRequest(id: curlRequest.id + 1, forward: forward); return }
+        #endif
+        turning = true
+        withAnimation(.appSmooth(duration: 0.3)) {
+            drag = forward ? -pageWidth : pageWidth
+        }
+        let originModel = model
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            defer { turning = false }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                // The destination was laid out for this model/place/key. A chapter jump, source switch or new
+                // layout during the animation owns the reader now; the old slide must not save over it.
+                if !Task.isCancelled, !readerClosed, model === originModel, model.place == place,
+                   pageKey == key, store.pageTurn == .pages {
+                    model.move(to: target)
+                }
+                drag = 0
+            }
+        }
+    }
+
+    private func step(_ forward: Bool) {
+        let current = model.currentChapter
+        guard let index = forward ? model.next(current) : model.previous(current) else { return }
+        Task { await model.open(index) }
+    }
+
+    private func stopReading() {
+        readerClosed = true
+        switchID = nil
+        switchTask?.cancel(); switchTask = nil
+        switchingModel?.close(); switchingModel = nil
+        model.close()
+    }
+
+    private func close() {
+        stopReading()
+        dismiss()
+    }
+
+    /// Marks the place being read, or unmarks the bookmark already on this page.
+    private func toggleBookmark(_ marked: NovelBookmark?) {
+        if let marked { store.removeBookmark(marked.id, from: model.book); return }
+        guard let here = model.here, model.chapters.indices.contains(here.chapter) else { return }
+        // Reading puts the book on the shelf, where its bookmarks are kept.
+        model.save(force: true)
+        store.addBookmark(NovelBookmark(chapterIndex: here.chapter, chapterTitle: model.chapters[here.chapter].title,
+                                        position: here.position, excerpt: here.excerpt), to: model.book)
+    }
+
+    /// Reads on from another source's copy of the book (#1450), at the same chapter (by title, else by number) and as far
+    /// into it. The shelf follows, bookmarks included; if the copy can't be read, the reader stays where it was.
+    private func switchSource(to other: NovelBook) {
+        guard !readerClosed, other.id != model.book.id, !switching else { return }
+        let old = model.book, current = model.currentChapter, position = model.here?.position ?? 0
+        let title = model.chapters.indices.contains(current) ? model.chapters[current].title : ""
+        model.save(force: true)
+        let request = UUID()
+        let migrationGeneration = store.migrationGeneration
+        switchID = request; switching = true; switchFailure = nil
+        switchTask = Task {
+            defer {
+                if switchID == request { switching = false; switchTask = nil; switchingModel = nil; switchID = nil }
+            }
+            do {
+                let filled = try await NovelBooks.shared.details(other)
+                try Task.checkCancellation()
+                let list = try await NovelBooks.shared.chapters(filled, refresh: true)
+                try Task.checkCancellation()
+                guard !readerClosed, switchID == request, store.accepts(migrationGeneration) else { throw CancellationError() }
+                guard let target = NovelChapterMatch.index(title: title, index: current, in: list) else {
+                    throw TVError.unsupported(L10n.text("The source listed no chapters for this book."))
+                }
+                let next = NovelReaderModel(NovelReading(book: filled, chapters: list, chapter: target, position: position))
+                switchingModel = next
+                await next.open(target, position: position)
+                try Task.checkCancellation()
+                guard !readerClosed, switchID == request, store.accepts(migrationGeneration) else { next.close(); throw CancellationError() }
+                if let failure = next.failure { throw TVError.unsupported(failure) }
+                model.close()
+                store.switchSource(of: old, to: filled, chapters: list)
+                model = next
+                next.save(force: true)
+            } catch is CancellationError {
+                switchingModel?.close()
+            } catch {
+                guard !readerClosed, !Task.isCancelled, switchID == request else { return }
+                switchingModel?.close()
+                switchFailure = L10n.text("Couldn’t read this book from %@: %@", store.name(of: other.sourceKey), error.novelMessage)
+            }
+        }
+    }
+
+    // MARK: Scroll layout
+
+    #if os(tvOS)
+    private let maxColumn: CGFloat = 1300
+    private let topMargin: CGFloat = 60
+    #elseif os(macOS)
+    private let maxColumn: CGFloat = 760
+    private let topMargin: CGFloat = 44
+    #else
+    private let maxColumn: CGFloat = 720
+    private let topMargin: CGFloat = 12
+    #endif
+
+    private var column: some View {
+        GeometryReader { geometry in
+            WithPerceptionTracking {
+                NovelScrollColumn(model: model, viewport: geometry.size.height) {
+                    WithPerceptionTracking {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(model.lines) { line in
+                                WithPerceptionTracking {
+                                    lineView(line)
+                                        .background(GeometryReader { lineGeometry in WithPerceptionTracking {
+                                            Color.clear.preference(key: NovelLineFrames.self,
+                                                value: [line.id: lineGeometry.frame(in: .named("novel.reading.column"))])
+                                         } })
+                                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { model.heights[line.id] = $0 }
+                                        .id(line.id)
+                                }
+                            }
+                            footer
+                        }
+                        .frame(maxWidth: maxColumn)
+                        .padding(.horizontal, store.margin)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, topMargin)
+                        .padding(.bottom, 40)
+                    }
+                }
+                .onAppear { viewport = geometry.size.height }
+                .appOnChange(of: geometry.size.height) { _, height in viewport = height }
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap($0.location, size: geometry.size) })
+            }
+        }
+        .padding(.vertical, store.verticalMargin)
+    }
+
+    @ViewBuilder private func lineView(_ line: NovelLine) -> some View {
+        if line.heading {
+            Text(line.text)
+                .font(store.font.font(size: store.fontSize * 1.45, bold: true))
+                .lineSpacing(store.fontSize * 0.3)
+                .padding(.top, line.offset == 0 && line.chapter == model.loaded.first ? store.fontSize * 1.2 : store.fontSize * 3)
+                .padding(.bottom, store.fontSize * 1.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .id(line.id)
+        } else {
+            Text((line.continued ? "" : "\u{3000}\u{3000}") + line.text)
+                .font(store.font.font(size: store.fontSize))
+                .lineSpacing(max(0, store.fontSize * (store.lineHeight - 1.3)))
+                .padding(.top, line.continued ? max(0, store.fontSize * (store.lineHeight - 1.3)) : store.fontSize * (store.paragraphSpacing + 0.15))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .id(line.id)
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        VStack(spacing: 14) {
+            if model.loadingNext { ProgressView() }
+            else if let failure = model.nextFailure {
+                Text(failure).font(.footnote).multilineTextAlignment(.center).opacity(0.7)
+                Button(L10n.text("Try Again")) { Task { await model.loadNext() } }.controlButton()
+            } else if !model.hasNext {
+                Text(L10n.text("The End")).font(store.font.font(size: store.fontSize, bold: true)).opacity(0.6)
+                Text(L10n.text("You've reached the latest chapter.")).font(.footnote).opacity(0.5)
+            }
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 50)
+        // A short chapter leaves the foot on screen with no scrolling to read on: load the next one as it shows.
+        .onAppear { if model.hasNext, model.nextFailure == nil { Task { await model.loadNext() } } }
+    }
+
+    // MARK: Controls
+
+    private var controls: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(NovelRoundButtonStyle(size: 40))
+                    .accessibilityLabel(L10n.text("Close"))
+                    .accessibilityIdentifier("novel.reader.close")
+                VStack(spacing: 2) {
+                    Text(model.book.name).font(.footnote.weight(.semibold))
+                    Text(model.currentTitle).font(.caption2).opacity(0.6)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                let marked = model.bookmark(among: store.bookmarks(model.book), key: pageKey)
+                Button { toggleBookmark(marked) } label: { Image(systemName: marked == nil ? "bookmark" : "bookmark.fill") }
+                    .buttonStyle(NovelRoundButtonStyle(size: 40))
+                    .disabled(model.here == nil)
+                    .accessibilityLabel(marked == nil ? L10n.text("Add Bookmark") : L10n.text("Remove Bookmark"))
+                    .accessibilityIdentifier("novel.reader.bookmark")
+                Button { showsSources = true } label: {
+                    if switching { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.left.arrow.right") }
+                }
+                .buttonStyle(NovelRoundButtonStyle(size: 40))
+                .disabled(switching)
+                .accessibilityLabel(L10n.text("Change Source"))
+                .accessibilityIdentifier("novel.reader.source")
+                Button { showContents = true } label: { Image(systemName: "list.bullet") }
+                    .buttonStyle(NovelRoundButtonStyle(size: 40))
+                    .accessibilityLabel(L10n.text("Contents"))
+            }
+            #if os(macOS)
+            // Up in the title bar, as in the manga reader: under the 52 pt title bar the buttons sat far below the top edge.
+            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 22)
+            #else
+            .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 22)
+            #endif
+            // The page's own colour fades in behind the bar, so the text never runs under the buttons.
+            .background {
+                LinearGradient(stops: [.init(color: colors.background, location: 0), .init(color: colors.background, location: 0.8),
+                                       .init(color: colors.background.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea(edges: .top)
+            }
+            Spacer(minLength: 0)
+            if let failure = switchFailure {
+                Text(failure).font(.footnote).padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassSurface(.regular, in: Capsule()).padding(.bottom, 10)
+                    .onTapGesture { switchFailure = nil }
+            }
+            if let failure = model.nextFailure, store.pageTurn == .pages {
+                Text(failure).font(.footnote).padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassSurface(.regular, in: Capsule()).padding(.bottom, 10)
+            }
+            bottomPanel
+                .background(alignment: .bottom) {
+                    LinearGradient(colors: [colors.background.opacity(0), colors.background.opacity(0.9)], startPoint: .top, endPoint: .bottom)
+                        .padding(.top, -60)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+        }
+        #if os(tvOS)
+        .focusSection()
+        .defaultFocus($controlFocus, "contents")
+        #endif
+        #if os(macOS)
+        .ignoresSafeArea(.container, edges: .top)
+        .background { ReaderHidesWindowButtons() }
+        #endif
+    }
+
+    private var bottomPanel: some View {
+        VStack(spacing: 16) {
+            switch panel {
+            case .text: textSettings
+            case .theme: themeSettings
+            case nil: EmptyView()
+            }
+            if panel != nil { Divider().opacity(0.5) }
+            chapterRow
+            HStack(spacing: tabSpacing) {
+                tab("contents", L10n.text("Contents"), "list.bullet", selected: false) { showContents = true }
+                tab("text", L10n.text("Text"), "Aa", selected: panel == .text) { toggle(.text) }
+                tab("theme", L10n.text("Theme"), "paintpalette", selected: panel == .theme) { toggle(.theme) }
+                tab("layout", store.pageTurn == .pages ? L10n.text("Paged") : L10n.text("Scroll"),
+                    store.pageTurn == .pages ? "book" : "scroll", selected: false) {
+                    store.pageTurn = store.pageTurn == .pages ? .scroll : .pages
+                }
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 16)
+        .frame(maxWidth: panelWidth)
+        .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .padding(.horizontal, 12).padding(.bottom, 6)
+        .animation(.appSmooth(duration: 0.25), value: panel)
+    }
+
+    #if os(tvOS)
+    private let panelWidth: CGFloat = 1100
+    private let tabSpacing: CGFloat = 18
+    #else
+    private let panelWidth: CGFloat = 560
+    private let tabSpacing: CGFloat = 6
+    #endif
+
+    private func toggle(_ next: Panel) { withAnimation(.appSmooth(duration: 0.25)) { panel = panel == next ? nil : next } }
+
+    /// The chapter buttons with the slider between them on one centre line, and where reading is beneath.
+    private var chapterRow: some View {
+        VStack(spacing: 6) {
+            HStack(alignment: .center, spacing: 14) {
+                Button { step(false) } label: { Image(systemName: "chevron.backward.2") }
+                    .buttonStyle(NovelRoundButtonStyle(size: 38))
+                    .disabled(model.previous(model.currentChapter) == nil)
+                    .accessibilityLabel(L10n.text("Previous Chapter"))
+                #if os(tvOS)
+                chapterLabel.frame(maxWidth: .infinity)
+                #else
+                if model.readable.count > 1 {
+                    Slider(value: Binding(get: { scrub ?? Double(model.readableIndex) }, set: { scrub = $0.rounded() }),
+                           in: 0...Double(model.readable.count - 1)) { editing in
+                        guard !editing, let value = scrub else { return }
+                        Task { await scrubbed(to: value) }
+                    }
+                    .tint(colors.text.opacity(0.75))
+                } else {
+                    Spacer(minLength: 0)
+                }
+                #endif
+                Button { step(true) } label: { Image(systemName: "chevron.forward.2") }
+                    .buttonStyle(NovelRoundButtonStyle(size: 38))
+                    .disabled(model.next(model.currentChapter) == nil)
+                    .accessibilityLabel(L10n.text("Next Chapter"))
+            }
+            #if !os(tvOS)
+            chapterLabel
+            #endif
+        }
+    }
+
+    /// Opens the chapter the slider was let go at. The thumb stays there until the chapter is open; clearing it first
+    /// sent it back to the old chapter for a moment.
+    private func scrubbed(to value: Double) async {
+        let readable = model.readable
+        guard !readable.isEmpty else { return }
+        await model.open(readable[min(readable.count - 1, max(0, Int(value)))].index)
+        if scrub == value { scrub = nil }
+    }
+
+    /// The chapter the slider points at while dragged, otherwise "12 / 340".
+    private var chapterLabel: some View {
+        Group {
+            if let scrub, model.readable.indices.contains(Int(scrub)) {
+                Text(model.title(of: model.readable[Int(scrub)].index))
+            } else {
+                Text(model.progressText)
+            }
+        }
+        .font(.caption.monospacedDigit()).opacity(0.7).lineLimit(1)
+    }
+
+    private func tab(_ id: String, _ title: String, _ symbol: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        #if os(tvOS)
+        // Apple TV: a glass pill with the icon before the word, as the TV app's buttons; focus is the only highlight.
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if symbol == "Aa" { Text("Aa").font(.system(size: 28, weight: .medium, design: .serif)) }
+                else { Image(systemName: symbol) }
+                Text(title).lineLimit(1)
+            }
+            .font(.callout.weight(.medium))
+            .frame(maxWidth: .infinity)
+        }
+        .glassPill(lift: 1.04, selected: selected)
+        .focused($controlFocus, equals: id)
+        #else
+        Button(action: action) {
+            VStack(spacing: 4) {
+                // "Aa" as text: the textformat symbols turn into 大小 in Chinese.
+                Group {
+                    if symbol == "Aa" { Text("Aa").font(.system(size: 18, weight: .medium, design: .serif)) }
+                    else { Image(systemName: symbol).font(.system(size: 18, weight: .regular)) }
+                }
+                .frame(height: 22)
+                Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(selected ? AnyShapeStyle(colors.text.opacity(0.12)) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #endif
+    }
+
+    private var textSettings: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                Text("A").font(.system(size: smallA)).frame(width: aWidth, alignment: .leading)
+                NovelAdjuster(value: $store.fontSize, range: NovelStore.fontRange, step: 1, label: L10n.text("Font Size")) { "\(Int($0))" }
+                Text("A").font(.system(size: smallA * 1.7)).frame(width: largeAWidth)
+            }
+            HStack(spacing: 12) {
+                Text(L10n.text("Line Spacing")).font(.caption).opacity(0.75).lineLimit(1).frame(width: labelWidth, alignment: .leading)
+                NovelAdjuster(value: $store.lineHeight, range: NovelStore.lineHeightRange, step: 0.05, label: L10n.text("Line Spacing")) { String(format: "%.2f", $0) }
+                #if os(tvOS)
+                Color.clear.frame(width: largeAWidth, height: 1)
+                #endif
+            }
+            // #1430: paragraphs, and margins at the sides and above and below the text.
+            adjusterRow(L10n.text("Paragraph Spacing"), value: $store.paragraphSpacing, range: NovelStore.paragraphSpacingRange, step: 0.1) {
+                String(format: "%.1f", $0)
+            }
+            adjusterRow(L10n.text("Side Margins"), value: $store.margin, range: NovelStore.marginRange, step: 2) { "\(Int($0))" }
+            adjusterRow(L10n.text("Top & Bottom"), value: $store.verticalMargin, range: NovelStore.verticalMarginRange, step: marginStep) { "\(Int($0))" }
+            // #1007: chapters in Traditional or Simplified characters, converted as they arrive.
+            pickerRow(L10n.text("Chinese Script"), selection: Binding(get: { store.script }, set: { store.script = $0; model.reconvert() })) {
+                Text(L10n.text("Original Text")).tag(NovelScript.original)
+                Text(L10n.text("Traditional")).tag(NovelScript.traditional)
+                Text(L10n.text("Simplified")).tag(NovelScript.simplified)
+            }
+            #if os(iOS)
+            // #1437, #1452: pages curl over as in Books, or slide.
+            if store.pageTurn == .pages {
+                pickerRow(L10n.text("Page Turn"), selection: $store.curl) {
+                    Text(L10n.text("Slide")).tag(false)
+                    Text(L10n.text("Curl")).tag(true)
+                }
+            }
+            #endif
+            HStack(spacing: 8) {
+                ForEach(NovelFontChoice.allCases) { choice in WithPerceptionTracking {
+                    Button { store.font = choice } label: {
+                        #if os(tvOS)
+                        // Apple TV: the tabs' glass pills, the chosen one lighter.
+                        HStack(spacing: 10) {
+                            Text(choice.title).font(choice.font(size: 28))
+                            if fonts.downloading.contains(choice) { ProgressView() }
+                        }
+                        .frame(maxWidth: .infinity)
+                        #else
+                        HStack(spacing: 6) {
+                            Text(choice.title).font(choice.font(size: 16))
+                            if fonts.downloading.contains(choice) { ProgressView().controlSize(.mini) }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(store.font == choice ? AnyShapeStyle(colors.text.opacity(0.14)) : AnyShapeStyle(colors.text.opacity(0.05)),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(colors.text.opacity(store.font == choice ? 0.6 : 0), lineWidth: 1.5)
+                        }
+                        #endif
+                    }
+                    #if os(tvOS)
+                    .glassPill(lift: 1.04, selected: store.font == choice)
+                    #else
+                    .buttonStyle(.plain)
+                    #endif
+                    .accessibilityAddTraits(store.font == choice ? .isSelected : [])
+                 } }
+            }
+        }
+    }
+
+    private func settingLabel(_ title: String) -> some View {
+        Text(title).font(.caption).opacity(0.75).lineLimit(1).frame(width: labelWidth, alignment: .leading)
+    }
+
+    private func adjusterRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
+                             format: @escaping (Double) -> String) -> some View {
+        HStack(spacing: 12) {
+            settingLabel(title)
+            NovelAdjuster(value: value, range: range, step: step, label: title, format: format)
+            #if os(tvOS)
+            Color.clear.frame(width: largeAWidth, height: 1)
+            #endif
+        }
+    }
+
+    private func pickerRow<Value: Hashable, Options: View>(_ title: String, selection: Binding<Value>,
+                                                          @ViewBuilder options: () -> Options) -> some View {
+        HStack(spacing: 12) {
+            settingLabel(title)
+            Picker(title, selection: selection, content: options).pickerStyle(.segmented).labelsHidden()
+            #if os(tvOS)
+            Color.clear.frame(width: largeAWidth, height: 1)
+            #endif
+        }
+    }
+
+    #if !os(tvOS)
+    /// A picture behind the page (#1265): picked from Photos on iPhone and iPad, from a file on the Mac.
+    private var backgroundSettings: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                settingLabel(L10n.text("Background Image"))
+                Spacer(minLength: 0)
+                let choose = store.backgroundImage == nil ? L10n.text("Choose Image…") : L10n.text("Change Image…")
+                #if os(iOS)
+                PhotosPicker(selection: $pickedPhoto, matching: .images) { Text(choose).lineLimit(1) }
+                    .fixedSize()
+                #else
+                Button { picksBackground = true } label: { Text(choose).lineLimit(1) }
+                    .fixedSize()
+                #endif
+                if store.backgroundImage != nil {
+                    Button(role: .destructive) {
+                        #if os(iOS)
+                        pickedPhoto = nil
+                        #endif
+                        store.removeBackground()
+                    } label: { Image(systemName: "trash") }
+                        .accessibilityLabel(L10n.text("Remove"))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            if store.backgroundImage != nil {
+                adjusterRow(L10n.text("Image Opacity"), value: $store.backgroundOpacity, range: NovelStore.backgroundOpacityRange, step: 0.05) {
+                    "\(Int(($0 * 100).rounded()))%"
+                }
+            }
+            if backgroundFailed {
+                Text(L10n.text("This picture can't be used.")).font(.caption).opacity(0.75)
+            }
+        }
+        #if os(iOS)
+        .task(id: pickedPhoto) {
+            guard !Task.isCancelled, let item = pickedPhoto else { return }
+            let generation = store.migrationGeneration
+            let data = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, store.accepts(generation), !readerClosed else { return }
+            var used = false
+            if let data { used = await store.setBackground(data) }
+            guard !Task.isCancelled, store.accepts(generation), !readerClosed else { return }
+            backgroundFailed = !used
+            pickedPhoto = nil
+        }
+        .onDisappear { pickedPhoto = nil }
+        #else
+        .fileImporter(isPresented: $picksBackground, allowedContentTypes: [.image]) { result in
+            guard case .success(let url) = result else { return }
+            Task {
+                let scoped = url.startAccessingSecurityScopedResource()
+                let data = try? Data(contentsOf: url)
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                var used = false
+                if let data { used = await store.setBackground(data) }
+                backgroundFailed = !used
+            }
+        }
+        #endif
+    }
+    #endif
+
+    private var themeSettings: some View {
+        VStack(spacing: 14) {
+            Picker(L10n.text("Appearance"), selection: $store.appearance) {
+                ForEach(NovelAppearance.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: themeColumns), spacing: 10) {
+                ForEach(NovelTheme.allCases) { theme in WithPerceptionTracking {
+                    let swatch = theme.colors(dark: dark)
+                    let selected = store.theme == theme
+                    Button { store.theme = theme } label: {
+                        VStack(spacing: 1) {
+                            Text("Aa").font(.system(size: 18, weight: .semibold, design: .serif))
+                            Text(theme.title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                        .foregroundStyle(swatch.text)
+                        .frame(maxWidth: .infinity).frame(height: 58)
+                        .background(swatch.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(selected ? colors.text : colors.text.opacity(0.15), lineWidth: selected ? 2 : 1)
+                        }
+                    }
+                    #if os(tvOS)
+                    .buttonStyle(.card)
+                    #else
+                    .buttonStyle(.plain)
+                    #endif
+                    .accessibilityLabel(theme.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                 } }
+            }
+            #if !os(tvOS)
+            backgroundSettings
+            #endif
+        }
+    }
+
+    #if os(tvOS)
+    private let themeColumns = 6
+    private let labelWidth: CGFloat = 240
+    /// The small A sits in the labels' column on Apple TV, so the three adjusters line up.
+    private let aWidth: CGFloat? = 240
+    private let largeAWidth: CGFloat? = 60
+    private let smallA: CGFloat = 22
+    private let marginStep = 4.0
+    #else
+    private let marginStep = 2.0
+    private let themeColumns = 4
+    private let labelWidth: CGFloat = 112
+    private let aWidth: CGFloat? = nil
+    private let largeAWidth: CGFloat? = nil
+    private let smallA: CGFloat = 13
+    #endif
+}
+
+/// A slider; on Apple TV, which has none, a minus and a plus button around the value.
+private struct NovelAdjuster: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let label: String
+    let format: (Double) -> String
+    var body: some View {
+        WithPerceptionTracking {
+        #if os(tvOS)
+        HStack(spacing: 20) {
+            Button { value = max(range.lowerBound, value - step) } label: { Image(systemName: "minus") }
+            Text(format(value)).font(.body.monospacedDigit()).frame(minWidth: 80)
+            Button { value = min(range.upperBound, value + step) } label: { Image(systemName: "plus") }
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel(label)
+        #else
+        // No `step:` — it draws a tick for every value; the value is rounded to the step instead.
+        Slider(value: Binding(get: { value }, set: { value = min(range.upperBound, max(range.lowerBound, ($0 / step).rounded() * step)) }), in: range) { Text(label) }
+            .labelsHidden()
+            .tint(Color.primary.opacity(0.7))
+        #endif
+    
+        }
+    }
+}
+
+/// A round glass button for the reader's controls, in the page's text colour.
+private struct NovelRoundButtonStyle: ButtonStyle {
+    var size: CGFloat = 44
+    func makeBody(configuration: Configuration) -> some View { Plate(configuration: configuration, size: size) }
+    private struct Plate: View {
+        let configuration: ButtonStyleConfiguration
+        let size: CGFloat
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.isFocused) private var focused
+        var body: some View {
+        WithPerceptionTracking {
+            #if os(tvOS)
+            // Apple TV: bigger, and white with a dark symbol under focus, as the system's round buttons.
+            configuration.label
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(focused ? AnyShapeStyle(Color.black) : AnyShapeStyle(.primary))
+                .frame(width: 72, height: 72)
+                .glassSurface(focused ? .regular.tint(.white).interactive() : .regular, in: Circle())
+                .scaleEffect(configuration.isPressed ? 1.05 : focused ? 1.15 : 1)
+                .opacity(enabled ? 1 : 0.35)
+                .animation(.easeOut(duration: 0.15), value: focused)
+            #else
+            configuration.label
+                .font(.system(size: size * 0.38, weight: .semibold))
+                .frame(width: size, height: size)
+                .glassSurface(.regular.interactive(), in: Circle())
+                .contentShape(Circle())
+                .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.35)
+            #endif
+        
+        }
+    }
+    }
+}
+
+/// The table of contents inside the reader, the current chapter in view, and the book's bookmarks beside it.
+private struct NovelReaderContents: View {
+    let model: NovelReaderModel
+    let colors: (background: Color, text: Color)
+    let dark: Bool
+    @Binding var showsBookmarks: Bool
+    /// A chapter, and how far into it.
+    let open: (Int, Double) -> Void
+    @State private var store = NovelStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private var bookmarks: [NovelBookmark] { store.bookmarks(model.book) }
+
+    var body: some View {
+        WithPerceptionTracking {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker(L10n.text("Show"), selection: $showsBookmarks) {
+                    Text(L10n.text("Contents")).tag(false)
+                    Text(L10n.text("Bookmarks")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .accessibilityIdentifier("novel.reader.contentsKind")
+                if showsBookmarks {
+                    bookmarkList
+                } else {
+                    NovelChapterList(book: model.book, chapters: model.displayChapters, current: model.currentChapter,
+                                     colors: NovelListColors(background: colors.background, text: colors.text, accent: colors.text),
+                                     originalChapters: model.chapters) { open($0, 0) }
+                }
+            }
+            .background(colors.background.ignoresSafeArea())
+            .navigationTitle(showsBookmarks ? L10n.text("Bookmarks") : L10n.text("Contents"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            #if !os(tvOS)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Done")) { dismiss() } } }
+            #endif
+        }
+        .environment(\.colorScheme, dark ? .dark : .light)
+        #if !os(tvOS)
+        .appSheetBackground(colors.background)
+        #endif
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 560)
+        #endif
+    
+        }
+    }
+}
+
+extension NovelReaderContents {
+    @ViewBuilder fileprivate var bookmarkList: some View {
+        if bookmarks.isEmpty {
+            EmptyResults(symbol: "bookmark", title: L10n.text("No Bookmarks"), message: L10n.text("Use the bookmark button at the top of the page to mark your place."))
+                .foregroundStyle(colors.text)
+                .frame(maxHeight: .infinity)
+        } else {
+            List {
+                ForEach(bookmarks) { bookmark in WithPerceptionTracking {
+                    Button { open(bookmark.chapterIndex, bookmark.position) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(bookmark.chapterTitle).font(.body.weight(.semibold)).lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text(bookmark.created, format: .dateTime.month().day()).font(.caption).opacity(0.6)
+                            }
+                            if !bookmark.excerpt.isEmpty { Text(bookmark.excerpt).font(.callout).opacity(0.7).lineLimit(2) }
+                        }
+                        .foregroundStyle(colors.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("novel.reader.bookmark." + bookmark.id.uuidString)
+                    .contextMenu {
+                        Button(role: .destructive) { store.removeBookmark(bookmark.id, from: model.book) } label: {
+                            Label(L10n.text("Remove Bookmark"), systemImage: "trash")
+                        }
+                    }
+                    #if !os(tvOS)
+                    .listRowBackground(colors.background)
+                    #endif
+                 } }
+                #if !os(tvOS)
+                .onDelete { offsets in
+                    let marked = bookmarks
+                    for offset in offsets { store.removeBookmark(marked[offset].id, from: model.book) }
+                }
+                #endif
+            }
+            #if !os(tvOS)
+            .scrollContentBackground(.hidden)
+            #endif
+        }
+    }
+}

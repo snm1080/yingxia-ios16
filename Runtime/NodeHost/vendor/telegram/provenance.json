@@ -1,0 +1,134 @@
+{
+  "bundle": "../teleproto.cjs",
+  "sha256": "1daa841a135f601955eefb32d59e00a9276f2fe0db3108bf5ec68067e88710cf",
+  "bytes": 1436950,
+  "nodeTarget": 24,
+  "builder": {
+    "name": "esbuild",
+    "version": "0.25.11"
+  },
+  "nativeCifrante": false,
+  "localPatches": [
+    {
+      "module": "teleproto/crypto/IGE.js",
+      "source": "mobile-ige.cjs",
+      "sha256": "a912c2476dcbbf214e44dc5b7ea6b9fe32badcee80f785323f538e6a36c636ae"
+    }
+  ],
+  "externalImports": [
+    "assert",
+    "buffer",
+    "constants",
+    "crypto",
+    "events",
+    "fs",
+    "net",
+    "node:crypto",
+    "node:events",
+    "node:http",
+    "node:https",
+    "node:module",
+    "node:net",
+    "node:timers/promises",
+    "node:zlib",
+    "os",
+    "path",
+    "stream",
+    "util",
+    "zlib"
+  ],
+  "dependencies": [
+    {
+      "name": "big-integer",
+      "version": "1.6.52",
+      "license": "Unlicense",
+      "tarball": "https://registry.npmjs.org/big-integer/-/big-integer-1.6.52.tgz",
+      "integrity": "sha512-QxD8cf2eVqJOOz63z6JIN9BzvVs/dlySa5HGSBH5xtR8dPteIRQnBxxKqkNTiT6jbDTF6jAfrd4oMcND9RGbQg=="
+    },
+    {
+      "name": "cifrante",
+      "version": "0.6.0",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/cifrante/-/cifrante-0.6.0.tgz",
+      "integrity": "sha512-SeKW5whBnFx+pwZ+BfWcqOgDyuIH8gCRvlXQiLcm1wAldSRdeuyQxWXld23l4W/wsGURcdczd0dm/QBRBWurDw=="
+    },
+    {
+      "name": "graceful-fs",
+      "version": "4.2.12",
+      "license": "BlueOak-1.0.0",
+      "tarball": "https://registry.npmjs.org/graceful-fs/-/graceful-fs-4.2.12.tgz",
+      "integrity": "sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw=="
+    },
+    {
+      "name": "imurmurhash",
+      "version": "0.1.4",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/imurmurhash/-/imurmurhash-0.1.4.tgz",
+      "integrity": "sha512-JmXMZ6wuvDmLiHEml9ykzqO6lwFbof0GG4IkcGaENdCRDDmMVnny7s5HsIgHCbaq0w2MyPhDqkhTUgS2LU2PHA=="
+    },
+    {
+      "name": "ip-address",
+      "version": "10.7.6",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/ip-address/-/ip-address-10.7.6.tgz",
+      "integrity": "sha512-00LYkM6byILa9eQIx6qoaXCM40xTLd56AZ4vyaPW3YTyb49VZYPo5xsiAq4tuQ54GH4R7gVdYScJ1B7B77PuTg=="
+    },
+    {
+      "name": "mime",
+      "version": "3.0.0",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/mime/-/mime-3.0.0.tgz",
+      "integrity": "sha512-jSCU7/VB1loIWBZe14aEYHU/+1UMEHoaO7qxCOVJOw9GgH72VAWppxNcjU+x9a2k3GSIBXNKxXQFqRvvZ7vr3A=="
+    },
+    {
+      "name": "node-localstorage",
+      "version": "2.2.1",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/node-localstorage/-/node-localstorage-2.2.1.tgz",
+      "integrity": "sha512-vv8fJuOUCCvSPjDjBLlMqYMHob4aGjkmrkaE42/mZr0VT+ZAU10jRF8oTnX9+pgU9/vYJ8P7YT3Vd6ajkmzSCw=="
+    },
+    {
+      "name": "slide",
+      "version": "1.1.6",
+      "license": "ISC",
+      "tarball": "https://registry.npmjs.org/slide/-/slide-1.1.6.tgz",
+      "integrity": "sha512-NwrtjCg+lZoqhFU8fOwl4ay2ei8PaqCBOUV3/ektPY9trO1yQ1oXEfmHAhKArUVUr/hOHvy5f6AdP17dCM0zMw=="
+    },
+    {
+      "name": "smart-buffer",
+      "version": "4.2.0",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/smart-buffer/-/smart-buffer-4.2.0.tgz",
+      "integrity": "sha512-94hK0Hh8rPqQl2xXc3HsaBoOXKV20MToPkcXvwbISWLEs+64sBq5kFgn2kJDHb1Pry9yrP0dxrCI9RRci7RXKg=="
+    },
+    {
+      "name": "socks",
+      "version": "2.8.11",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/socks/-/socks-2.8.11.tgz",
+      "integrity": "sha512-2H/uQ7+SNP0hK16RorTak0mWrFoqo4AnAVGSUl2dT07obgWdWt9grml+VDl1LklgUOPWM4Abo0u86Cvp8vFjYw=="
+    },
+    {
+      "name": "store2",
+      "version": "2.14.4",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/store2/-/store2-2.14.4.tgz",
+      "integrity": "sha512-srTItn1GOvyvOycgxjAnPA63FZNwy0PTyUBFMHRM+hVFltAeoh0LmNBz9SZqUS9mMqGk8rfyWyXn3GH5ReJ8Zw=="
+    },
+    {
+      "name": "teleproto",
+      "version": "1.232.0",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/teleproto/-/teleproto-1.232.0.tgz",
+      "integrity": "sha512-dW6f8If1ezPOYUoOynAEXXAgvljKQgSQoLuconA/QSfgWNhHnU1UAEi3HQoQu4o5ttMvvx+QzI6Fpv0noBFltg=="
+    },
+    {
+      "name": "write-file-atomic",
+      "version": "1.3.4",
+      "license": "ISC",
+      "tarball": "https://registry.npmjs.org/write-file-atomic/-/write-file-atomic-1.3.4.tgz",
+      "integrity": "sha512-SdrHoC/yVBPpV0Xq/mUZQIpW2sWXAShb/V4pomcJXh92RuaO+f3UTWItiR3Px+pLnV2PvC2/bfn5cwr5X6Vfxw=="
+    }
+  ],
+  "lockSHA256": "7119742c280030a7584faee2ee4065200f6843ecf2d49a3dae8d695241e40d8a"
+}
