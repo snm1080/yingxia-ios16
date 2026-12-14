@@ -33,6 +33,8 @@ public enum MainThreadSampler {
     nonisolated(unsafe) private static var inclusiveCounts: [String: Int] = [:]
     nonisolated(unsafe) private static var symbolCache: [UInt64: String] = [:]
     nonisolated(unsafe) private static var tickMaxMs = 0.0
+    nonisolated(unsafe) private static var lastFailure = "none"
+    nonisolated(unsafe) private static var everSampled = false
 
     /// Call from the main thread (the frames summary does); captures the
     /// main mach thread and stack bounds, starts the timer once.
@@ -71,16 +73,33 @@ public enum MainThreadSampler {
                 leafCounts = [:]; inclusiveCounts = [:]
                 tickMaxMs = 0
             }
+            let state = samplerStateLocked()
             guard samples > 0 else {
-                return "mainSamples=0 mainSampleFail=\(failed) samplerMaxMs=\(String(format: "%.2f", tickMaxMs))"
+                return "mainSamples=0 mainSampleFail=\(failed) samplerState=\(state) samplerMaxMs=\(String(format: "%.2f", tickMaxMs))"
             }
             func top(_ counts: [String: Int], _ label: String) -> String {
                 counts.sorted { $0.value > $1.value }.prefix(3).enumerated().map { index, pair in
                     "\(label)\(index + 1)=\(pair.key):\(String(format: "%.1f", Double(pair.value) * 100 / Double(samples)))%"
                 }.joined(separator: " ")
             }
-            return "mainSamples=\(samples) mainSampleFail=\(failed) \(top(leafCounts, "mainLeaf")) \(top(inclusiveCounts, "mainIncl")) samplerMaxMs=\(String(format: "%.2f", tickMaxMs))"
+            return "mainSamples=\(samples) mainSampleFail=\(failed) samplerState=\(state) \(top(leafCounts, "mainLeaf")) \(top(inclusiveCounts, "mainIncl")) samplerMaxMs=\(String(format: "%.2f", tickMaxMs))"
         }
+    }
+
+    /// Build 101 self-proof: frames always carries samplerState so a
+    /// silent sampler is distinguishable from a missing build. Build
+    /// 100's frames carried no sampler fields at all because CI linked
+    /// a stale IOSPlaybackSession object from the cached DerivedData.
+    private static func samplerStateLocked() -> String {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: enabledKey) != nil, !defaults.bool(forKey: enabledKey) { return "off" }
+        #if canImport(Darwin) && arch(arm64)
+        if timer == nil { return "failed:notStarted" }
+        if !everSampled { return "failed:\(lastFailure)" }
+        return "running"
+        #else
+        return "failed:unsupportedArch"
+        #endif
     }
 
     #if canImport(Darwin) && arch(arm64)
@@ -89,11 +108,11 @@ public enum MainThreadSampler {
         if defaults.object(forKey: enabledKey) != nil, !defaults.bool(forKey: enabledKey) { return }
         let started = ProcessInfo.processInfo.systemUptime
         let (thread, low, high) = lock.withLock { (mainThread, stackLow, stackHigh) }
-        guard thread != 0 else { return }
+        guard thread != 0 else { lock.withLock { lastFailure = "noMainThread" }; return }
         var addresses: [UInt64] = []
         addresses.reserveCapacity(24)
         guard thread_suspend(thread) == KERN_SUCCESS else {
-            lock.withLock { failed += 1 }
+            lock.withLock { failed += 1; lastFailure = "suspendFail" }
             return
         }
         var state = arm_thread_state64_t()
@@ -120,12 +139,12 @@ public enum MainThreadSampler {
         }
         thread_resume(thread)
         guard !addresses.isEmpty else {
-            lock.withLock { failed += 1 }
+            lock.withLock { failed += 1; lastFailure = "emptyStack" }
             return
         }
         let symbols = addresses.map { symbolicate($0) }
         lock.withLock {
-            samples += 1
+            samples += 1; everSampled = true
             if let leaf = symbols.first { leafCounts[leaf, default: 0] += 1 }
             for symbol in Set(symbols) { inclusiveCounts[symbol, default: 0] += 1 }
             tickMaxMs = max(tickMaxMs, (ProcessInfo.processInfo.systemUptime - started) * 1000)
