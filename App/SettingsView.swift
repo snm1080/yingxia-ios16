@@ -1335,6 +1335,13 @@ struct LicensesView: View {
 
 struct DiagnosticsView: View {
     @State private var mainThreadSampler = MainThreadSampler.isSessionEnabled
+    @AppStorage(DiagToggles.syncKey) private var diagSync = true
+    @AppStorage(DiagToggles.danmakuKey) private var diagDanmaku = true
+    @AppStorage(DiagToggles.diagnosticsKey) private var diagDiagnostics = true
+    @AppStorage(DiagToggles.prefetchKey) private var diagPrefetch = true
+    @AppStorage(DiagToggles.livePanelKey) private var diagLivePanel = true
+    @AppStorage(DiagToggles.historyKey) private var diagHistory = true
+    @AppStorage(CloudSync.enabledKey) private var diagCloud = true
     @State private var entries: [LogEntry] = []
     @State private var level = "all"
     @State private var search = ""
@@ -1404,6 +1411,14 @@ struct DiagnosticsView: View {
             Toggle(L10n.text("Main-thread stack sampler"), isOn: $mainThreadSampler)
                 .font(.system(size: 15))
                 .appOnChange(of: mainThreadSampler) { _, on in MainThreadSampler.setSessionEnabled(on) }
+            Text(L10n.text("A/B对照（默认全开，逐个关播一段导出对比）")).font(.system(size: 15, weight: .semibold))
+            Toggle(L10n.text("观影记录同步"), isOn: $diagSync).font(.system(size: 15))
+            Toggle(L10n.text("弹幕面"), isOn: $diagDanmaku).font(.system(size: 15))
+            Toggle(L10n.text("诊断埋点 frames/watchdog"), isOn: $diagDiagnostics).font(.system(size: 15))
+            Toggle(L10n.text("预取下一集"), isOn: $diagPrefetch).font(.system(size: 15))
+            Toggle(L10n.text("直播频道面板"), isOn: $diagLivePanel).font(.system(size: 15))
+            Toggle(L10n.text("history 周期 record/persist"), isOn: $diagHistory).font(.system(size: 15))
+            Toggle(L10n.text("iCloud CloudSync"), isOn: $diagCloud).font(.system(size: 15))
         }
     }
     private var actions: some View {

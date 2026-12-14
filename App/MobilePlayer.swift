@@ -611,6 +611,7 @@ struct MobilePlayerView: View {
     }
 
     private func openChannelPanel() {
+        guard DiagToggles.livePanel else { return }
         clearLabels()
         channelPanelGroup = channel.group
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showsChannelPanel = true }

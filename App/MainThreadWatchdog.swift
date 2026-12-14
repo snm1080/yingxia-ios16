@@ -54,6 +54,7 @@ final class MainThreadWatchdog: @unchecked Sendable {
     }
 
     private func ping() {
+        guard DiagToggles.diagnostics else { return }
         ticks += 1
         let tick = ticks
         let heartbeat = tick % 100 == 0

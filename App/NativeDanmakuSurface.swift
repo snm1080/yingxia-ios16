@@ -244,7 +244,7 @@ struct NativeDanmakuSurface: UIViewRepresentable {
     }
 
     private func display(_ link: CADisplayLink) {
-        guard !suspended else { return }
+        guard DiagToggles.danmakuSurface, !suspended else { return }
         guard let clock, let renderer, let configuration, viewport.width > 0, viewport.height > 0 else { return }
         let snapshot = clock.snapshot()
         let time = snapshot.position - configuration.delay

@@ -779,6 +779,17 @@ import TVCore
                                     (ProcessInfo.processInfo.systemUptime - summaryStarted) * 1000)
         }
         guard let counters = engine.frameCounters else { lastFrameCounters = nil; return }
+        // Build 101对照: diagnostics toggle off stops watchdog (gated in
+        // ping) and reduces frames to the minimal comparable line —
+        // dropped + thread CPU + toggle state — so Sam can still
+        // compare mainCpuMs/dropped for this segment.
+        if !DiagToggles.diagnostics {
+            let prevDropped = lastFrameCounters?.cumulative.first ?? counters.droppedFrames
+            lastFrameCounters = (counters.rendered, [counters.droppedFrames])
+            Diagnostics.shared.record(.info, "player.frames",
+                "dropped=\(counters.droppedFrames &- prevDropped) \(ThreadCPU.consumeWindow()) \(DiagToggles.stateString()) pos=\(String(format: "%.1f", position))")
+            return
+        }
         // Build 92 split: every cumulative counter differenced the same
         // way; tickMaxMs is already a per-window value.
         let cumulative: [UInt32] = [counters.droppedFrames, counters.droppedPackets,
@@ -814,7 +825,7 @@ import TVCore
         let comments = danmaku
         let window = comments.filter { $0.time >= position - 8 && $0.time <= position }.count
         Diagnostics.shared.record(.info, "player.frames",
-            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) tickSchedLateMaxMs=\(String(format: "%.1f", counters.tickSchedLateMaxMs)) tickSchedLateMeanMs=\(String(format: "%.2f", schedLateMeanMs)) drawMaxMs=\(String(format: "%.1f", counters.drawMaxMs)) watchdogMaxMs=\(MainThreadWatchdog.shared.consumeWindowMaxMs()) sampleMaxMs=\(String(format: "%.1f", engine.consumeSampleMaxMs())) saveHistoryMaxMs=\(String(format: "%.1f", saveHistoryMaxMs)) syncReportMaxMs=\(WebHTVSync.shared.consumeReportWindowMaxMs()) cloudSyncMaxMs=\(CloudSync.consumeWindowMaxMs()) cloudSyncComputeMaxMs=\(CloudSync.consumeComputeWindowMaxMs()) persistDrainMaxMs=\(PlaybackHistory.consumePersistDrainWindowMaxMs()) recordComputeMaxMs=\(PlaybackHistory.consumeRecordComputeWindowMaxMs()) \(PlaybackHistory.consumePersistBreakdownWindow()) posPublish=\(engine.consumePositionPublishCount()) entriesAssign=\(PlaybackHistory.consumeEntriesAssignCount()) \(DanmakuPresentStats.consume()) \(SurfaceBodyStats.consume()) \(ThreadCPU.consumeWindow()) \(MainThreadSampler.consumeWindow()) frameSummaryMaxMs=\(String(format: "%.1f", frameSummaryMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) pos=\(String(format: "%.1f", position))")
+            "rendered=\(counters.rendered - previous.rendered) dropped=\(d[0]) droppedPackets=\(d[1]) dropCatchUp=\(d[2]) dropTimeline=\(d[3]) dropFlush=\(d[4]) dropOther=\(d[5]) catchUpDiff40=\(d[6]) catchUpDiff60=\(d[7]) catchUpDiff100=\(d[8]) ticks=\(d[9]) ticksLate25=\(d[10]) tickMaxMs=\(String(format: "%.1f", counters.tickMaxMs)) tickSchedLateMaxMs=\(String(format: "%.1f", counters.tickSchedLateMaxMs)) tickSchedLateMeanMs=\(String(format: "%.2f", schedLateMeanMs)) drawMaxMs=\(String(format: "%.1f", counters.drawMaxMs)) watchdogMaxMs=\(MainThreadWatchdog.shared.consumeWindowMaxMs()) sampleMaxMs=\(String(format: "%.1f", engine.consumeSampleMaxMs())) saveHistoryMaxMs=\(String(format: "%.1f", saveHistoryMaxMs)) syncReportMaxMs=\(WebHTVSync.shared.consumeReportWindowMaxMs()) cloudSyncMaxMs=\(CloudSync.consumeWindowMaxMs()) cloudSyncComputeMaxMs=\(CloudSync.consumeComputeWindowMaxMs()) persistDrainMaxMs=\(PlaybackHistory.consumePersistDrainWindowMaxMs()) recordComputeMaxMs=\(PlaybackHistory.consumeRecordComputeWindowMaxMs()) \(PlaybackHistory.consumePersistBreakdownWindow()) posPublish=\(engine.consumePositionPublishCount()) entriesAssign=\(PlaybackHistory.consumeEntriesAssignCount()) \(DanmakuPresentStats.consume()) \(SurfaceBodyStats.consume()) \(ThreadCPU.consumeWindow()) \(MainThreadSampler.consumeWindow()) frameSummaryMaxMs=\(String(format: "%.1f", frameSummaryMaxMs)) decoded=\(d[11]) lateArrival40=\(d[12]) lateArrival60=\(d[13]) lateArrival100=\(d[14]) displayFPS=\(String(format: "%.1f", counters.displayFPS)) sourceFPS=\(String(format: "%.2f", engine.frameRate)) size=\(Int(size.width))x\(Int(size.height)) decoder=\(engine.currentDecoder) syncDiff=\(String(format: "%.3f", counters.syncDiff)) danmaku=\(catalogDanmaku.enabled ? "on" : "off") danmakuLoaded=\(comments.count) danmakuWindow8s=\(window) speed=\(engine.speed) paused=\(paused) buffering=\(buffering) live=\(isLive) \(DiagToggles.stateString()) pos=\(String(format: "%.1f", position))")
         saveHistoryMaxMs = 0
         frameSummaryMaxMs = 0
     }
@@ -883,7 +894,7 @@ import TVCore
                 self.updateSkipping()
                 self.queueUpcomingIfDue()
                 ticks += 1
-                if ticks % 5 == 0 { self.saveHistory() }
+                if ticks % 5 == 0, DiagToggles.historyPeriodic { self.saveHistory() }
                 if ticks % 10 == 0 { self.logFrameSummary() }
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -1878,7 +1889,7 @@ import TVCore
         channel.historyContext?.episodeName ?? channel.name
     }
     private func queueUpcomingIfDue() {
-        let enabled = UserDefaults.standard.object(forKey: "local.playback.prefetchNext") as? Bool ?? true
+        let enabled = (UserDefaults.standard.object(forKey: "local.playback.prefetchNext") as? Bool ?? true) && DiagToggles.prefetch
         let ahead = max(0, engine.bufferedPosition - position)
         let healthy = NextMediaPolicy.mayPrepare(enabled: enabled, paused: paused, buffering: buffering,
             seeking: engine.seeking || restoringPosition || seekingSegment, bufferedSeconds: ahead, speed: Double(engine.speed))

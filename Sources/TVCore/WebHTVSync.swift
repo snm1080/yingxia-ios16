@@ -89,7 +89,7 @@ import Foundation
             reportWindowMaxMs = max(reportWindowMaxMs,
                                     (ProcessInfo.processInfo.systemUptime - started) * 1000)
         }
-        guard isConfigured, context.readingProgress == nil else { return }
+        guard DiagToggles.sync, isConfigured, context.readingProgress == nil else { return }
         let position = completed && duration > 0 ? duration : position
         guard position >= 1, duration > 0, position.isFinite, duration.isFinite else { return }
         let key = Self.historyKey(sourceKey: context.sourceKey, videoID: context.videoID)
@@ -107,7 +107,7 @@ import Foundation
     /// scope=all record for a full clear. Remote deletions land through
     /// `adopt`, which never reaches this path, so they cannot echo back.
     public func reportDeleted(_ entries: [PlaybackHistoryEntry], all: Bool) {
-        guard isConfigured, !entries.isEmpty else { return }
+        guard DiagToggles.sync, isConfigured, !entries.isEmpty else { return }
         let now = Date()
         if all {
             var record = baseRecord(event: "playback.deleted", now: now)
@@ -202,7 +202,7 @@ import Foundation
     /// standalone library); `origin` resolves a site key to the origin its
     /// synthesized entries must carry to be visible and resumable.
     public func pull(history: PlaybackHistory, scope: String?, origin: @escaping (String) -> URL?) {
-        guard isConfigured, let base = baseURL, !pulling else { return }
+        guard DiagToggles.sync, isConfigured, let base = baseURL, !pulling else { return }
         pulling = true
         Task { @MainActor [weak self] in
             guard let self else { return }
