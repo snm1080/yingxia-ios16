@@ -1885,6 +1885,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         guard interval.isFinite, interval > 0 else { return }
         dynamicInfo.displayTickCount &+= 1
         if interval > 0.025 { dynamicInfo.displayTickLate25Count &+= 1 }
+        if interval > 0.05 { dynamicInfo.displayTickSpike50Count &+= 1 }
         dynamicInfo.displayTickMaxIntervalMs = max(dynamicInfo.displayTickMaxIntervalMs, interval * 1000)
         if scheduleLate.isFinite, scheduleLate >= 0 {
             dynamicInfo.displayTickScheduleLateSumMs += scheduleLate * 1000

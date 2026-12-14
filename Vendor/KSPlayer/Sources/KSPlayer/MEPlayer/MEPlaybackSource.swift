@@ -103,6 +103,7 @@ final class MEPlaybackSource: OutputRenderSourceDelegate {
         combinedInfo.catchUpDiffOver100Count = source.catchUpDiffOver100Count
         combinedInfo.displayTickCount = source.displayTickCount
         combinedInfo.displayTickLate25Count = source.displayTickLate25Count
+        combinedInfo.displayTickSpike50Count = source.displayTickSpike50Count
         // Window maxima are consumed by the summary reader; accumulate
         // with max so accesses between summaries cannot lose a peak.
         combinedInfo.displayTickMaxIntervalMs = max(combinedInfo.displayTickMaxIntervalMs, source.displayTickMaxIntervalMs)

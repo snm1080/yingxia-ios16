@@ -22,6 +22,7 @@ private final class DanmakuPreferenceObservation: @unchecked Sendable {
 enum DanmakuPresentStats {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var count = 0
+    nonisolated(unsafe) private static var displayCalls = 0
     nonisolated(unsafe) private static var skipped = 0
     nonisolated(unsafe) private static var maxMs = 0.0
     static func record(ms: Double, skipped: Bool) {
@@ -31,10 +32,11 @@ enum DanmakuPresentStats {
             maxMs = max(maxMs, ms)
         }
     }
+    static func noteDisplayCall() { lock.withLock { displayCalls += 1 } }
     static func consume() -> String {
         lock.withLock {
-            defer { count = 0; skipped = 0; maxMs = 0 }
-            return "danmakuPresent=\(count) danmakuPresentSkip=\(skipped) danmakuPresentMaxMs=\(String(format: "%.1f", maxMs))"
+            defer { count = 0; skipped = 0; maxMs = 0; displayCalls = 0 }
+            return "danmakuPresent=\(count) danmakuPresentSkip=\(skipped) danmakuPresentMaxMs=\(String(format: "%.1f", maxMs)) danmakuDisplayCalls=\(displayCalls)"
         }
     }
 }
@@ -237,13 +239,17 @@ struct NativeDanmakuSurface: UIViewRepresentable {
         let maximum = Float(window?.screen.maximumFramesPerSecond ?? 60)
         // Dense first-window rasterization is sliced by the renderer. Drain its
         // outstanding slices promptly before settling into the 100 ms cadence.
-        let preferred = needsFrame || (hasAdvanced && !paused) ? maximum : min(10, maximum)
+        // Build 104: ordinary scrolling is CoreAnimation-driven and only
+        // needs 100 ms scheduling; needsFrame used to pin the link at
+        // maximum rate, waking the main thread 60x/s to early-return.
+        let preferred = (hasAdvanced && !paused) ? maximum : min(10, maximum)
         if link.preferredFrameRateRange.preferred != preferred {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, preferred), maximum: preferred, preferred: preferred)
         }
     }
 
     private func display(_ link: CADisplayLink) {
+        DanmakuPresentStats.noteDisplayCall()
         guard DiagToggles.danmakuSurface, !suspended else { return }
         guard let clock, let renderer, let configuration, viewport.width > 0, viewport.height > 0 else { return }
         let snapshot = clock.snapshot()

@@ -68,6 +68,8 @@ public class DynamicInfo: ObservableObject {
     /// Display-link ticks and ticks whose interval exceeded 25 ms.
     public var displayTickCount = UInt32(0)
     public var displayTickLate25Count = UInt32(0)
+    /// Build 104: ticks over 50 ms — the residual-drop spike bucket.
+    public var displayTickSpike50Count = UInt32(0)
     public var displayTickMaxIntervalMs = 0.0
     // Build 93: split tick lateness into scheduling delay (callback time
     // minus the display link's frame timestamp; cumulative sum/count for

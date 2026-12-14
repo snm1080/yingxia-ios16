@@ -36,7 +36,7 @@ final class MainThreadWatchdog: @unchecked Sendable {
     func start() {
         guard timer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(10))
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(25))
         timer.setEventHandler { [weak self] in self?.ping() }
         timer.resume()
         self.timer = timer
