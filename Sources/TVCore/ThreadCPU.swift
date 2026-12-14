@@ -9,9 +9,17 @@ import Darwin
 /// thread is not named exactly "nodejs". Build 98 aggregates CPU by
 /// thread name, matches any name containing "node", and reports the
 /// busiest non-main thread by name so contention has an owner.
+///
+/// Build 102 audit: thread_basic_info user_time+system_time is real
+/// on-CPU time (sleep/wait excluded; spin counts). mainCpuMs jumped
+/// ~1.73 s (builds 98/99) to ~4.1-5.1 s (build 101) with tickMax and
+/// dropped NOT worsening, which the old fields could not explain.
+/// windowMs (actual elapsed) + mainUserMs/mainSysMs split now make
+/// the number self-checking: mainCpuMs <= windowMs must hold for a
+/// single thread, and user vs sys shows spin vs kernel work.
 public enum ThreadCPU {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var previous: (main: Double, total: Double, byThread: [UInt64: (name: String, cpu: Double)])?
+    nonisolated(unsafe) private static var previous: (main: Double, mainUser: Double, mainSys: Double, total: Double, at: Double, byThread: [UInt64: (name: String, cpu: Double)])?
     /// Captured from the first consumeWindow() call on the main thread
     /// (the sampler runs on the main actor); pthread_main_thread_np is
     /// not exposed to Swift.
@@ -24,7 +32,7 @@ public enum ThreadCPU {
         let now = snapshot()
         return lock.withLock {
             defer { previous = now }
-            guard let previous else { return "mainCpuMs=0 nodeCpuMs=0 unnamedCpuMs=0 totalCpuMs=0 topThread=none topCpuMs=0" }
+            guard let previous else { return "mainCpuMs=0 mainUserMs=0 mainSysMs=0 windowMs=0 nodeCpuMs=0 unnamedCpuMs=0 totalCpuMs=0 topThread=none topCpuMs=0" }
             let main = max(0, now.main - previous.main)
             let total = max(0, now.total - previous.total)
             // Build 99: per-thread deltas. Aggregating by name merged every
@@ -42,24 +50,27 @@ public enum ThreadCPU {
                 }
             }
             let safeName = topName.replacingOccurrences(of: " ", with: "_")
-            return String(format: "mainCpuMs=%.0f nodeCpuMs=%.0f unnamedCpuMs=%.0f totalCpuMs=%.0f topThread=%@ topCpuMs=%.0f",
-                          main, node, unnamed, total, safeName, topDelta)
+            let mainUser = max(0, now.mainUser - previous.mainUser)
+            let mainSys = max(0, now.mainSys - previous.mainSys)
+            let windowMs = max(0, (now.at - previous.at) * 1000)
+            return String(format: "mainCpuMs=%.0f mainUserMs=%.0f mainSysMs=%.0f windowMs=%.0f nodeCpuMs=%.0f unnamedCpuMs=%.0f totalCpuMs=%.0f topThread=%@ topCpuMs=%.0f",
+                          main, mainUser, mainSys, windowMs, node, unnamed, total, safeName, topDelta)
         }
     }
 
-    private static func snapshot() -> (main: Double, total: Double, byThread: [UInt64: (name: String, cpu: Double)]) {
+    private static func snapshot() -> (main: Double, mainUser: Double, mainSys: Double, total: Double, at: Double, byThread: [UInt64: (name: String, cpu: Double)]) {
         #if canImport(Darwin)
         var threads: thread_act_array_t?
         var count: mach_msg_type_number_t = 0
         guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS, let threads else {
-            return (0, 0, [:])
+            return (0, 0, 0, 0, ProcessInfo.processInfo.systemUptime, [:])
         }
         defer {
             for index in 0..<Int(count) { mach_port_deallocate(mach_task_self_, threads[index]) }
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads),
                           vm_size_t(Int(count) * MemoryLayout<thread_t>.stride))
         }
-        var main = 0.0, total = 0.0
+        var main = 0.0, mainUser = 0.0, mainSys = 0.0, total = 0.0
         var byThread: [UInt64: (name: String, cpu: Double)] = [:]
         let capturedMain = lock.withLock { mainPthread }
         for index in 0..<Int(count) {
@@ -72,12 +83,13 @@ public enum ThreadCPU {
                 }
             }
             guard result == KERN_SUCCESS else { continue }
-            let cpuMs = (Double(info.user_time.seconds) + Double(info.system_time.seconds)) * 1000
-                + (Double(info.user_time.microseconds) + Double(info.system_time.microseconds)) / 1000
+            let userMs = Double(info.user_time.seconds) * 1000 + Double(info.user_time.microseconds) / 1000
+            let sysMs = Double(info.system_time.seconds) * 1000 + Double(info.system_time.microseconds) / 1000
+            let cpuMs = userMs + sysMs
             total += cpuMs
             guard let pthread = pthread_from_mach_thread_np(thread) else { continue }
             if let capturedMain, pthread_equal(pthread, capturedMain) != 0 {
-                main += cpuMs
+                main += cpuMs; mainUser += userMs; mainSys += sysMs
             } else {
                 var name = [CChar](repeating: 0, count: 64)
                 let threadName = pthread_getname_np(pthread, &name, name.count) == 0
@@ -85,9 +97,9 @@ public enum ThreadCPU {
                 byThread[UInt64(UInt(bitPattern: UnsafeRawPointer(pthread)))] = (threadName, cpuMs)
             }
         }
-        return (main, total, byThread)
+        return (main, mainUser, mainSys, total, ProcessInfo.processInfo.systemUptime, byThread)
         #else
-        return (0, 0, [:])
+        return (0, 0, 0, 0, ProcessInfo.processInfo.systemUptime, [:])
         #endif
     }
 }

@@ -1334,7 +1334,6 @@ struct LicensesView: View {
 }
 
 struct DiagnosticsView: View {
-    @State private var mainThreadSampler = MainThreadSampler.isSessionEnabled
     @AppStorage(DiagToggles.syncKey) private var diagSync = true
     @AppStorage(DiagToggles.danmakuKey) private var diagDanmaku = true
     @AppStorage(DiagToggles.diagnosticsKey) private var diagDiagnostics = true
@@ -1408,9 +1407,6 @@ struct DiagnosticsView: View {
             Text(L10n.text("Runtime Activity")).font(.system(size: 24, weight: .bold))
             #endif
             Text(L10n.text("Inspect plugin requests and errors.")).font(.system(size: 17)).foregroundStyle(.secondary)
-            Toggle(L10n.text("Main-thread stack sampler"), isOn: $mainThreadSampler)
-                .font(.system(size: 15))
-                .appOnChange(of: mainThreadSampler) { _, on in MainThreadSampler.setSessionEnabled(on) }
             Text(L10n.text("A/B对照（默认全开，逐个关播一段导出对比）")).font(.system(size: 15, weight: .semibold))
             Toggle(L10n.text("观影记录同步"), isOn: $diagSync).font(.system(size: 15))
             Toggle(L10n.text("弹幕面"), isOn: $diagDanmaku).font(.system(size: 15))
