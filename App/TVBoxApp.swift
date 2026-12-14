@@ -33,131 +33,145 @@ import TVCore
         #endif
         SubtitleTranslationSetup.install()
     }
+
+    // Build fix (upstream-diag only, semantics unchanged): RootView's modifier chain was
+    // one expression in `body`; the CI compiler timed out type-checking it
+    // (TVBoxApp.swift:36). Split into three view properties so each chunk is
+    // type-checked independently; modifier order is preserved.
+    private var rootBase: some View {
+        RootView().environment(store).environment(updates).environment(announcements)
+            #if !os(tvOS)
+            // tvOS draws plain buttons and section links in the tint, so it keeps the neutral default.
+            .tint(Brand.accent)
+            #endif
+            .task { Diagnostics.shared.record(.info, "app", "Application scene opened") }
+            .task { await ErrorReports.shared.start() }
+            .task {
+                await store.loadSavedSubscriptions()
+                guard !Task.isCancelled else { return }
+                #if os(iOS)
+                guard await LocalBackupCoordinator.recover(store) else { return }
+                async let prepareRuntime: Void = store.prepareSelectedSubscriptionRuntime()
+                #endif
+                await store.restoreSubscription()
+                store.subscriptionUpdateForegroundChanged(scenePhase == .active)
+                store.startSubscriptionUpdates()
+                // After the saved subscriptions load, so the ones another device added load beside them.
+                store.cloudSync?.start()
+                #if os(iOS)
+                await FollowingNotifications.shared.reconcile(shows: store.followedShows.items)
+                await prepareRuntime
+                #endif
+            }
+            .task {
+                // Builds before 1.1 recorded no version, so earlier use shows as a saved subscription.
+                await updates.launched(returning: UserDefaults.standard.string(forKey: "subscriptionAddress") != nil)
+            }
+            .task {
+                await announcements.check()
+            }
+            #if os(tvOS) || os(macOS)
+            .task { BilibiliCastController.shared.start(store) }
+            .appOnChange(of: store.extrasUnlocked) { _, unlocked in if unlocked { BilibiliCastController.shared.start(store) } }
+            #endif
+            #if os(tvOS) || os(macOS)
+            .task { PlayOnController.shared.start(store) }
+            #endif
+    }
+    private var rootLinked: some View {
+        rootBase
+            #if os(iOS)
+            // Both links carry the app's one scheme, and only the action's host tells them apart.
+            .onOpenURL { url in
+                if let link = DouyinHandoff.Link(url) { douyinHandoff = link }
+                else if let link = SubscriptionImportLink(url) { subscriptionLink = link }
+            }
+            .sheet(item: $douyinHandoff) { perceptionArgument0 in WithPerceptionTracking { DouyinHandoffView(link: perceptionArgument0) } }
+            .sheet(item: $subscriptionLink) { perceptionArgument0 in WithPerceptionTracking { SubscriptionImportView(link: perceptionArgument0) } }
+            #elseif os(macOS)
+            .onOpenURL { url in if let link = SubscriptionImportLink(url) { subscriptionLink = link } }
+            .sheet(item: $subscriptionLink) { perceptionArgument0 in WithPerceptionTracking { SubscriptionImportView(link: perceptionArgument0) } }
+            // Without this, every link opened a second main window, and the sheet showed in both.
+            .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+            #endif
+            // A launch that ends while active, without passing through here, crashed or was ended.
+            .appOnChange(of: scenePhase, initial: true) { _, phase in ErrorReports.shared.onScreen(phase == .active) }
+            #if os(iOS)
+            .onReceive(NotificationCenter.default.publisher(for: FollowedShows.changed)) { _ in
+                guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { notice in
+                guard LocalBackupReload.includes(notice, [.following]) else { return }
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AirSchedules.changed).receive(on: RunLoop.main)) { _ in
+                guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: TMDBServiceSettings.changed).receive(on: RunLoop.main)) { _ in
+                guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+            }
+            #endif
+    }
+    private var rootFinal: some View {
+        rootLinked
+            .appOnChange(of: scenePhase) { _, phase in
+                if phase == .background { store.subscriptionUpdateForegroundChanged(false) }
+                if phase == .active { store.subscriptionUpdateForegroundChanged(true) }
+                if phase == .background {
+                    #if os(iOS)
+                    PlaybackHistoryLifecycle.enterBackground(history: store.playbackHistory)
+                    #endif
+                    Task { _ = await Diagnostics.shared.snapshot(); ErrorReports.shared.save() }
+                    store.cloudSync?.flushPending()
+                }
+                if phase == .active {
+                    Task { await ErrorReports.shared.sendIfDue() }
+                    #if os(iOS)
+                    if !store.restoringBackup, !store.backupRecoveryRequired {
+                        Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                    }
+                    #endif
+                    // Another viewer may have taken over the Apple TV: ask iCloud for what changed (#584).
+                    store.cloudSync?.refresh()
+                }
+                #if os(tvOS) || os(macOS)
+                // Phones only see the TV while the app is open.
+                if phase == .background { BilibiliCastController.shared.stop() }
+                if phase == .active { BilibiliCastController.shared.start(store) }
+                #endif
+                #if os(tvOS)
+                // As for Bilibili casts: other devices only see the TV while the app is open.
+                if phase == .background { PlayOnController.shared.stop() }
+                if phase == .active { PlayOnController.shared.start(store) }
+                #endif
+                #if !os(macOS)
+                if phase == .background { DownloadsLifecycle.enteredBackground() }
+                if phase == .active { DownloadsLifecycle.becameActive() }
+                #endif
+                // Apple TV and Mac sessions run for days; look again when the app comes back.
+                if phase == .active { Task { await updates.check(); await announcements.check() } }
+            }
+            #if os(tvOS)
+            .preferredColorScheme(.dark)
+            #endif
+            #if os(macOS)
+            .frame(minWidth: 920, minHeight: 640)
+            #endif
+    }
     var body: some Scene {
         WithPerceptionTracking {
             WindowGroup {
                 WithPerceptionTracking {
-                    RootView().environment(store).environment(updates).environment(announcements)
-                        #if !os(tvOS)
-                        // tvOS draws plain buttons and section links in the tint, so it keeps the neutral default.
-                        .tint(Brand.accent)
-                        #endif
-                        .task { Diagnostics.shared.record(.info, "app", "Application scene opened") }
-                        .task { await ErrorReports.shared.start() }
-                        .task {
-                            await store.loadSavedSubscriptions()
-                            guard !Task.isCancelled else { return }
-                            #if os(iOS)
-                            guard await LocalBackupCoordinator.recover(store) else { return }
-                            async let prepareRuntime: Void = store.prepareSelectedSubscriptionRuntime()
-                            #endif
-                            await store.restoreSubscription()
-                            store.subscriptionUpdateForegroundChanged(scenePhase == .active)
-                            store.startSubscriptionUpdates()
-                            // After the saved subscriptions load, so the ones another device added load beside them.
-                            store.cloudSync?.start()
-                            #if os(iOS)
-                            await FollowingNotifications.shared.reconcile(shows: store.followedShows.items)
-                            await prepareRuntime
-                            #endif
-                        }
-                        .task {
-                            // Builds before 1.1 recorded no version, so earlier use shows as a saved subscription.
-                            await updates.launched(returning: UserDefaults.standard.string(forKey: "subscriptionAddress") != nil)
-                        }
-                        .task {
-                            await announcements.check()
-                        }
-                        #if os(tvOS) || os(macOS)
-                        .task { BilibiliCastController.shared.start(store) }
-                        .appOnChange(of: store.extrasUnlocked) { _, unlocked in if unlocked { BilibiliCastController.shared.start(store) } }
-                        #endif
-                        #if os(tvOS) || os(macOS)
-                        .task { PlayOnController.shared.start(store) }
-                        #endif
-                        #if os(iOS)
-                        // Both links carry the app's one scheme, and only the action's host tells them apart.
-                        .onOpenURL { url in
-                            if let link = DouyinHandoff.Link(url) { douyinHandoff = link }
-                            else if let link = SubscriptionImportLink(url) { subscriptionLink = link }
-                        }
-                        .sheet(item: $douyinHandoff) { perceptionArgument0 in WithPerceptionTracking { DouyinHandoffView(link: perceptionArgument0) } }
-                        .sheet(item: $subscriptionLink) { perceptionArgument0 in WithPerceptionTracking { SubscriptionImportView(link: perceptionArgument0) } }
-                        #elseif os(macOS)
-                        .onOpenURL { url in if let link = SubscriptionImportLink(url) { subscriptionLink = link } }
-                        .sheet(item: $subscriptionLink) { perceptionArgument0 in WithPerceptionTracking { SubscriptionImportView(link: perceptionArgument0) } }
-                        // Without this, every link opened a second main window, and the sheet showed in both.
-                        .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-                        #endif
-                        // A launch that ends while active, without passing through here, crashed or was ended.
-                        .appOnChange(of: scenePhase, initial: true) { _, phase in ErrorReports.shared.onScreen(phase == .active) }
-                        #if os(iOS)
-                        .onReceive(NotificationCenter.default.publisher(for: FollowedShows.changed)) { _ in
-                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { notice in
-                            guard LocalBackupReload.includes(notice, [.following]) else { return }
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: AirSchedules.changed).receive(on: RunLoop.main)) { _ in
-                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: TMDBServiceSettings.changed).receive(on: RunLoop.main)) { _ in
-                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
-                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                        }
-                        #endif
-                        .appOnChange(of: scenePhase) { _, phase in
-                            if phase == .background { store.subscriptionUpdateForegroundChanged(false) }
-                            if phase == .active { store.subscriptionUpdateForegroundChanged(true) }
-                            if phase == .background {
-                                #if os(iOS)
-                                PlaybackHistoryLifecycle.enterBackground(history: store.playbackHistory)
-                                #endif
-                                Task { _ = await Diagnostics.shared.snapshot(); ErrorReports.shared.save() }
-                                store.cloudSync?.flushPending()
-                            }
-                            if phase == .active {
-                                Task { await ErrorReports.shared.sendIfDue() }
-                                #if os(iOS)
-                                if !store.restoringBackup, !store.backupRecoveryRequired {
-                                    Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
-                                }
-                                #endif
-                                // Another viewer may have taken over the Apple TV: ask iCloud for what changed (#584).
-                                store.cloudSync?.refresh()
-                            }
-                            #if os(tvOS) || os(macOS)
-                            // Phones only see the TV while the app is open.
-                            if phase == .background { BilibiliCastController.shared.stop() }
-                            if phase == .active { BilibiliCastController.shared.start(store) }
-                            #endif
-                            #if os(tvOS)
-                            // As for Bilibili casts: other devices only see the TV while the app is open.
-                            if phase == .background { PlayOnController.shared.stop() }
-                            if phase == .active { PlayOnController.shared.start(store) }
-                            #endif
-                            #if !os(macOS)
-                            if phase == .background { DownloadsLifecycle.enteredBackground() }
-                            if phase == .active { DownloadsLifecycle.becameActive() }
-                            #endif
-                            // Apple TV and Mac sessions run for days; look again when the app comes back.
-                            if phase == .active { Task { await updates.check(); await announcements.check() } }
-                        }
-                        #if os(tvOS)
-                        .preferredColorScheme(.dark)
-                        #endif
-                        #if os(macOS)
-                        .frame(minWidth: 920, minHeight: 640)
-                        #endif
+                    rootFinal
                 }
             }
             #if os(macOS)
