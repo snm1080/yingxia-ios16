@@ -269,6 +269,15 @@ extension PlaybackHistoryEntry {
         }
         return String(format: "%.1f", value)
     }
+    /// Build 105: position-only saves (the 5 s progress tick) no longer
+    /// assign `entries` every time — each assignment invalidates every
+    /// history observer behind the player, and build 104 steady state
+    /// showed exactly 2 tick spikes (>50 ms) per 10 s window, matching
+    /// the 5 s save cadence. Position-only results persist immediately
+    /// and publish to observers at most every 30 s; any structural
+    /// change (new episode, removal, adopt, artwork) publishes at once.
+    @PerceptionIgnored private var pendingPositionEntries: [PlaybackHistoryEntry]?
+    @PerceptionIgnored private var lastEntriesPublish = Date.distantPast
     @PerceptionIgnored private var recordInFlight = false
     @PerceptionIgnored private var queuedRecords: [RecordRequest] = []
     @PerceptionIgnored private var recordWaiters: [CheckedContinuation<Void, Never>] = []
@@ -304,6 +313,7 @@ extension PlaybackHistoryEntry {
     }
 
     public func record(_ originalContext: PlaybackHistoryContext, position: Double, duration: Double, now: Date = Date()) {
+        flushPendingPositionEntries()
         refreshPendingEntries()
         guard let next = Self.recordedEntries(entries, confirmedArtwork: confirmedArtwork,
                                               recordingScope: recordingScope, isEnabled: isEnabled,
@@ -336,7 +346,7 @@ extension PlaybackHistoryEntry {
     private func startRecord(_ request: RecordRequest) {
         recordInFlight = true
         refreshPendingEntries()
-        let snapshot = entries
+        let snapshot = pendingPositionEntries ?? entries
         let revision = entriesRevision
         let artwork = confirmedArtwork
         let scope = recordingScope
@@ -353,9 +363,17 @@ extension PlaybackHistoryEntry {
                 self.recordInFlight = false
                 if self.entriesRevision == revision {
                     if let next {
-                        self.entries = next
-                        self.persist()
-                        self.onChange?()
+                        if Self.isPositionOnly(next, versus: self.entries),
+                           Date().timeIntervalSince(self.lastEntriesPublish) < 30 {
+                            self.pendingPositionEntries = next
+                            self.persist(next)
+                        } else {
+                            self.pendingPositionEntries = nil
+                            self.entries = next
+                            self.lastEntriesPublish = Date()
+                            self.persist()
+                            self.onChange?()
+                        }
                     }
                 } else if self.queuedRecords.first?.context.historyIdentity != request.context.historyIdentity {
                     // Entries changed while computing (a removal, an adopt, a
@@ -373,6 +391,21 @@ extension PlaybackHistoryEntry {
                 }
             }
         }
+    }
+
+    static func isPositionOnly(_ next: [PlaybackHistoryEntry], versus current: [PlaybackHistoryEntry]) -> Bool {
+        guard next.count == current.count else { return false }
+        return zip(next, current).allSatisfy { $0.context == $1.context }
+    }
+
+    /// Publish a coalesced position-only save before any structural
+    /// mutation or read that must see the latest progress.
+    func flushPendingPositionEntries() {
+        guard let pending = pendingPositionEntries else { return }
+        pendingPositionEntries = nil
+        entries = pending
+        lastEntriesPublish = Date()
+        onChange?()
     }
 
     /// Pure form of `record`: the entries after recording, or nil for no
@@ -486,6 +519,7 @@ extension PlaybackHistoryEntry {
 
     /// Another device's merged history. Removing progress leaves the independent cache and skip preferences intact.
     public func adopt(_ synced: [PlaybackHistoryEntry]) {
+        flushPendingPositionEntries()
         var seen = Set<String>()
         let next = Self.bounded(synced.filter { Self.valid($0) }.sorted { $0.updatedAt > $1.updatedAt }
             .filter { seen.insert($0.id).inserted })
@@ -495,6 +529,7 @@ extension PlaybackHistoryEntry {
 
     public func remove(_ id: String) { remove(Set([id])) }
     public func remove(_ ids: Set<String>) {
+        flushPendingPositionEntries()
         refreshPendingEntries()
         let removed = entries.filter { ids.contains($0.id) }
         entries.removeAll { ids.contains($0.id) }; persist(); onChange?()
@@ -515,10 +550,12 @@ extension PlaybackHistoryEntry {
         if changed { persist() }
     }
     public func clear(scope: String?) {
+        flushPendingPositionEntries()
         refreshPendingEntries()
         remove(Set(entries(in: scope).map(\.id)))
     }
     public func clear() {
+        flushPendingPositionEntries()
         refreshPendingEntries()
         let removed = entries
         entries.removeAll(); persist(); onChange?()
@@ -542,9 +579,9 @@ extension PlaybackHistoryEntry {
         entry.updatedAt.timeIntervalSince1970.isFinite
     }
 
-    private func persist() {
+    private func persist(_ override: [PlaybackHistoryEntry]? = nil) {
         Self.noteEntriesAssign()
-        persistenceRevision = persistence.enqueue(entries, cache: cache) { [weak self] result in
+        persistenceRevision = persistence.enqueue(override ?? entries, cache: cache) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.persistenceRevision == result.revision,
                       self.persistence.latestRevision == result.revision else { return }
@@ -569,6 +606,7 @@ extension PlaybackHistoryEntry {
         while recordInFlight || !queuedRecords.isEmpty {
             await withCheckedContinuation { recordWaiters.append($0) }
         }
+        flushPendingPositionEntries()
         while true {
             let result = await persistence.flush()
             // A newer mutation may arrive before the main actor resumes after the drain.

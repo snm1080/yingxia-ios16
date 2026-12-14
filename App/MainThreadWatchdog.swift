@@ -63,6 +63,7 @@ final class MainThreadWatchdog: @unchecked Sendable {
             guard let self else { return }
             let ms = Int((DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
             lock.withLock { windowMaxMs = max(windowMaxMs, ms) }
+            if ms > 50 { SpikeMarks.noteSpike() }
             if ms > 100 {
                 // One warning a second at most; the window maximum in
                 // player.frames carries the full magnitude.
