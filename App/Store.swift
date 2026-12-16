@@ -1435,7 +1435,7 @@ import TVCore
     /// last recorded for it. False when the channel has no catalogue
     /// behind it (a file, a download, a direct address); the caller then
     /// falls back to restarting the channel as it is.
-    @discardableResult func reresolvePlayingEpisode(from channel: Channel, failed: ((String) -> Void)? = nil) -> Bool {
+    @discardableResult func reresolvePlayingEpisode(from channel: Channel, resumeOverride: Double? = nil, failed: ((String) -> Void)? = nil) -> Bool {
         guard playing == channel, let catalog = catalog(for: channel),
               let context = channel.historyContext, let episode = context.episode(in: catalog.video.episodes) else { return false }
         cancelEpisodeSelection()
@@ -1452,7 +1452,7 @@ import TVCore
                 Diagnostics.shared.record(.info, "player.startup", "entry=reresolve request=\(request) stage=source-ready elapsed=\(Date().timeIntervalSince(sourceStarted)) addr=\(PlaybackFailureDiagnostics.address(resolved.url))")
                 let saved = self.visibleHistory.first { $0.context.id == context.id && WorkerAddress.matchingKey($0.context.episodeID) == WorkerAddress.matchingKey(context.episodeID) && $0.context.episodeFlag == context.episodeFlag }
                 var next = self.catalogChannel(resolved, video: catalog.video, episode: episode, client: catalog.client,
-                                               resumePosition: saved?.resumePosition(for: episode))
+                                               resumePosition: resumeOverride ?? saved?.resumePosition(for: episode)) // Build 108: displayed position at failure beats the lagged history record
                 // A fresh request id makes the replay unmistakable even when
                 // the source hands back the very address it gave before.
                 next.playbackRequestID = UUID()

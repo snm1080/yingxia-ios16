@@ -1676,8 +1676,8 @@ extension Store {
     // A failure the session's own recovery cannot revive (it only ever
     // re-prepares the address in hand) escalates to the error page's own
     // remedy: resolve the episode afresh through its source.
-    session.onEscalateReresolve = { [weak store, weak session] failed in
-        store?.reresolvePlayingEpisode(from: failed, failed: { session?.lineSwitchFailed($0) }) ?? false
+    session.onEscalateReresolve = { [weak store, weak session] failed, resume in
+        store?.reresolvePlayingEpisode(from: failed, resumeOverride: resume, failed: { session?.lineSwitchFailed($0) }) ?? false
     }
     // A site-form play that fails before any picture, its worker route
     // answering no bytes, gets the store's deeper remedy once: the worker

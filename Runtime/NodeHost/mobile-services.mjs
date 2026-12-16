@@ -256,6 +256,15 @@ export class MobileServices {
           }
         }
         await this.cache.tail;
+        // Build 108: a prefetched island is consumed minutes after it was
+        // warmed; the signed upstream behind it may have expired by then,
+        // and the first range past the island then 404s mid-playback
+        // (exactly at the 15 MiB prefetch boundary). Mark warmed resources
+        // for sample revalidation on first read: a live upstream verifies
+        // the island and allows splicing, a dead one drops the cache and
+        // playback streams fresh through the proxy's own re-mint instead
+        // of dying at the boundary.
+        for (const resource of resources) { resource.sampleValidation = true; resource.validateOnRead = true; }
         return { bytes:received };
       }
       case 'settings.set': {

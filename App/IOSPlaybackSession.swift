@@ -56,6 +56,7 @@ import TVCore
     @PerceptionIgnored private var pendingOwnerRelease: Task<Void, Never>?
     @PerceptionIgnored private var recovery: Task<Void, Never>?
     @PerceptionIgnored private var recoveryAttempts = 0
+    @PerceptionIgnored private var failureResumePosition: Double?
     @PerceptionIgnored private var decoderRecoveryAttempts = 0
     @PerceptionIgnored private var lastRecovery: Date?
     /// Positions where the decoder already failed once in this episode, with
@@ -308,7 +309,7 @@ import TVCore
     var onUnplayableFile: (() -> String?)?
     /// Asks the store to resolve the failed channel's episode afresh, as the
     /// error page's Try Again does; true when a re-resolve is under way.
-    var onEscalateReresolve: (@MainActor (Channel) -> Bool)?
+    var onEscalateReresolve: (@MainActor (Channel, Double?) -> Bool)?
     /// Asks the store to heal a site-form play whose worker route answers
     /// no bytes: probe already logged by the session, the store restarts
     /// the bundle's worker, invalidates the spider's persisted state and
@@ -923,6 +924,15 @@ import TVCore
     private func finished(_ failure: Error?) {
         guard recovery == nil else { return }
         if let failure {
+            // Build 108: bank the displayed position at the first failure.
+            // The session's own reopen resets the engine to 0, and the
+            // escalate-to-reresolve that follows used to resume from the
+            // history record instead — build 105 coalesces position-only
+            // history publishes to 30 s, so that record lags 15-20 s and
+            // recovery visibly rewound. The banked value rides the
+            // escalation (and its backoff retries) as an override.
+            let displayed = max(position, engine.displayPosition)
+            if displayed > 0 { failureResumePosition = displayed }
             Diagnostics.shared.record(.warning, "player.recovery", "event=failure code=\(PlaybackFailureDiagnostics.codes(failure)) attempts=\(recoveryAttempts) decoderAttempts=\(decoderRecoveryAttempts) \(engine.failureDiagnostic)")
             if failure is KSPlaybackFailure {
                 // A spot that already failed once after a rebuild fails
@@ -967,7 +977,7 @@ import TVCore
     /// it — the caller then goes terminal exactly as before.
     private func escalateToReresolve(_ failure: Error) -> Bool {
         guard !reresolveEscalated, let channel = sourceChannel ?? playing,
-              let onEscalateReresolve, onEscalateReresolve(channel) else { return false }
+              let onEscalateReresolve, onEscalateReresolve(channel, failureResumePosition) else { return false }
         reresolveEscalated = true
         reresolveEscalatedEpisode = Self.episodeKey(channel)
         Diagnostics.shared.record(.info, "player.recovery", "event=escalate-reresolve code=\(PlaybackFailureDiagnostics.codes(failure)) attempts=\(recoveryAttempts) decoderAttempts=\(decoderRecoveryAttempts) addr=\(PlaybackFailureDiagnostics.address(channel.url))")
@@ -1002,7 +1012,7 @@ import TVCore
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled, self.generation == active else { return }
             self.reresolveBackoffTask = nil
-            if onEscalateReresolve(channel) {
+            if onEscalateReresolve(channel, self.failureResumePosition) {
                 Diagnostics.shared.record(.info, "player.recovery", "event=reresolve-backoff-fired attempt=\(attempt)")
                 self.steps = ["正在重新解析播放地址"]
             } else {
