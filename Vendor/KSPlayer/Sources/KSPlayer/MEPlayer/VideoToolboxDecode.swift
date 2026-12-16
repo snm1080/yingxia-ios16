@@ -208,12 +208,23 @@ class VideoToolboxDecode: DecodeProtocol {
     }
 
     func doFlushCodec() {
-        // The decode worker calls flush after the track has invalidated its
-        // output generation. Drain native callbacks before resetting their
-        // timestamp basis; they must not modify the next seek's state later.
-        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
+        // Build 107 root fix: a seek flush must retire the VT session, not
+        // merely wait for its asynchronous frames. Waiting keeps the old
+        // reference pictures; a backward seek near the head (target 0 from
+        // ~4.7s, diagnostics 2026-12-16) can wedge the session so no
+        // callback ever returns and the wait itself never completes.
+        // Recreating the session clears references; didSet invalidates the
+        // old session and resets submission slots. Stale callbacks are
+        // dropped by the track's generation guard.
+        if let replacement = DecompressionSession(assetTrack: session.assetTrack, options: options,
+            formatDescription: session.formatDescription) {
+            session = replacement
+        } else {
+            VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
+        }
         lastPosition = 0
         startTime = 0
+        awaitingLiveKeyFrame = false
     }
 
     func shutdown() {
