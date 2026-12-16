@@ -1205,7 +1205,7 @@ import TVCore
               let current = playing ?? sourceChannel else { return false }
         liveReresolveUsed = true
         liveReresolveSpends += 1
-        let resumeAt = resumeOverride ?? position
+        let resumeAt = resumeOverride ?? max(position, engine.displayPosition) // Build 107: published position lags ~7s; resume from displayed picture, not back 10s
         generation = UUID(); let active = generation
         restoringPosition = false; seekingSegment = false; pendingResume = nil
         preparationStarted = Date()
@@ -1716,7 +1716,7 @@ import TVCore
         preparation?.cancel(); preparation = nil; discardUpcoming()
         recoveryAttempts += 1; lastRecovery = Date()
         Diagnostics.shared.record(.info, "player.recovery", "event=begin reuseInput=\(reusePrepared) attempt=\(recoveryAttempts) \(engine.failureDiagnostic)")
-        let savedPosition = (pendingResume ?? position) + skipForward, savedTimeline = engine.timelineRevision
+        let savedPosition = (pendingResume ?? max(position, engine.displayPosition)) + skipForward, savedTimeline = engine.timelineRevision
         // Build 68: judged at the death, like the auto re-resolve —
         // a live-form play that died at its edge reopens at the
         // edge, not at the position the death interrupted (the
