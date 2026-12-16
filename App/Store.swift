@@ -39,7 +39,10 @@ import TVCore
     /// Library ownership follows the enabled subscription, including every enabled Python source
     /// and local playback. Source selection cannot move progress into another library.
     var historySubscriptions: [SubscriptionEntry] {
-        subscriptions.filter { $0.enabled && localSourceGroups[$0.address] != .python }
+        // Build 106: only the subscription group scopes history. Live
+        // entries (e.g. yingxia-lives-ysp) sat first and the Watching
+        // page named them as the current subscription.
+        subscriptions.filter { $0.enabled && (localSourceGroups[$0.address] ?? .subscription) == .subscription }
     }
     var historyScope: String? { historySubscriptions.first?.address }
     var visibleHistory: [PlaybackHistoryEntry] {

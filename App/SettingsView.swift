@@ -1433,6 +1433,9 @@ struct DiagnosticsView: View {
             Menu {
                 WithPerceptionTracking {
                     Button { export() } label: { Label(L10n.text("Export Logs"), systemImage: "square.and.arrow.up") }.disabled(exporting)
+                    Button(role: .destructive) {
+                        Task { await Diagnostics.shared.clear(); exportURL = nil; entries = []; await refresh() }
+                    } label: { Label(L10n.text("清除诊断日志"), systemImage: "trash") }
                     #if os(macOS)
                     Button { NSWorkspace.shared.open(Diagnostics.shared.directory) } label: {
                         Label(L10n.text("Open Log Folder"), systemImage: "folder")

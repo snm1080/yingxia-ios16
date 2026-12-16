@@ -125,6 +125,23 @@ public final class Diagnostics: @unchecked Sendable {
         }
     }
 
+    /// Build 106: manual clear from Settings → Diagnostics. Rotation
+    /// already caps disk at fileLimit × fileCount (2 MB × 4); this drops
+    /// retained files, the export copy, and the in-memory recent list.
+    public func clear() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.lock.lock(); self.pending.removeAll(); self.dropped = 0; self.lock.unlock()
+                self.reportedDropped = 0; self.recent.removeAll()
+                try? self.handle?.close(); self.handle = nil; self.size = 0; self.fileError = nil
+                let manager = FileManager.default
+                for index in 0..<self.fileCount { try? manager.removeItem(at: self.file(index)) }
+                try? manager.removeItem(at: self.directory.appendingPathComponent("diagnostics-export.jsonl"))
+                continuation.resume()
+            }
+        }
+    }
+
     private func file(_ index: Int) -> URL { directory.appendingPathComponent("runtime-\(index).jsonl") }
 
     private func drain() {

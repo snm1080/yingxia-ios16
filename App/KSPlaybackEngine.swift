@@ -175,6 +175,13 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     var onTick: (() -> Void)?
     var onFinish: ((Error?) -> Void)?
     var onDecoderChange: (() -> Void)?
+    /// Build 106: a VideoToolbox seek near the head can wedge forever —
+    /// the core seek completion never returns (diagnostics 2026-12-16:
+    /// seek to 0 from 4.7 s, then to 3.9 s after a manual soft/hard
+    /// switch, both silent while buffering froze at the target).
+    /// Fired once when a hardware seek outlives the watchdog; the
+    /// session reopens in software at the target.
+    var onSeekStalled: ((Double) -> Void)?
     /// External and AI cues remain owned by the session; PiP samples them at the decoded frame time.
     var pictureInPictureSubtitleProvider: ((Double) -> (primary: PlayerSubtitlePresentation, secondary: PlayerSubtitlePresentation))?
     private(set) var renderingRevision = UUID()
@@ -571,6 +578,16 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         let opening = openID, playerIdentity = ObjectIdentifier(player), sequence = request.sequence
         pendingSeek = nil; currentSeek = request
         Diagnostics.shared.record(.info, "player.seek", "stage=request sequence=\(sequence) target=\(request.time) native=\(Self.finite(player.currentPlaybackTime)) picture=\(Self.finite(player.displayedVideoTime))")
+        if decoder != "software" {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard let self, self.currentSeek?.sequence == sequence,
+                      self.mediaID == identity, self.openID == opening,
+                      self.decoder != "software" else { return }
+                Diagnostics.shared.record(.warning, "player.seek", "stage=stalled sequence=\(sequence) target=\(request.time) decoder=\(self.currentDecoder)")
+                self.onSeekStalled?(request.time)
+            }
+        }
         player.seek(time: request.time) { @Sendable [weak self] succeeded in
             Task { @MainActor [weak self] in
                 guard let self, let player = self.core, ObjectIdentifier(player) == playerIdentity,

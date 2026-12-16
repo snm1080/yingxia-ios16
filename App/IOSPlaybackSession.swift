@@ -420,6 +420,15 @@ import TVCore
         engine.onTick = { [weak self] in self?.updatePictureState(); self?.updateSubtitles() }
         engine.onFinish = { [weak self] error in self?.finished(error) }
         engine.onDecoderChange = { [weak self] in self?.reopenCurrent() }
+        // Build 106: wedged VideoToolbox seek — reopen in software at
+        // the seek target (engine.position already holds it). Manual
+        // soft switch proved this recovers; switching back to hard
+        // wedged again, so stay soft for this playback.
+        engine.onSeekStalled = { [weak self] _ in
+            guard let self else { return }
+            Diagnostics.shared.record(.warning, "player.recovery", "event=seek-stall-soft at=\(self.position)")
+            self.engine.setDecoder("software")
+        }
         engine.pictureInPictureSubtitleProvider = { [weak self] time in
             guard let self else { return (PlayerSubtitlePresentation(), PlayerSubtitlePresentation()) }
             self.subtitles.updateKS(lines: self.engine.subtitleLines, pictureSize: self.engine.presentationSize)
