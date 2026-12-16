@@ -1290,19 +1290,19 @@ struct MobilePlayerView: View {
         HStack(spacing: 3) {
             let previous = store.step(back: true, from: channel, session: session)
             let next = store.step(back: false, from: channel, session: session)
-            Button { previous?.go(); poke() } label: { Image(systemName: "backward.end.fill").playerControlTarget(48) }
+            Button { previous?.go(); poke() } label: { Image(systemName: "backward.end.fill").playerControlTarget(44) }
                 .disabled(previous == nil || previous?.busy == true).accessibilityLabel("上一集")
                 .accessibilityIdentifier("player.previous")
-            Button { session.togglePlayback(); poke() } label: { Image(systemName: session.paused ? "play.fill" : "pause.fill").playerControlTarget(48) }
+            Button { session.togglePlayback(); poke() } label: { Image(systemName: session.paused ? "play.fill" : "pause.fill").playerControlTarget(44) }
                 .accessibilityLabel(session.paused ? "播放" : "暂停")
                 .accessibilityIdentifier("player.playPause")
-            Button { next?.go(); poke() } label: { Image(systemName: "forward.end.fill").playerControlTarget(48) }
+            Button { next?.go(); poke() } label: { Image(systemName: "forward.end.fill").playerControlTarget(44) }
                 .disabled(next == nil || next?.busy == true).accessibilityLabel("下一集")
                 .accessibilityIdentifier("player.next")
-            Button { togglePanel(.speed) } label: { Text(Self.speedLabel(speed)).font(.system(size: PlayerToolbarButtonStyle.glyphSize, weight: .semibold)).playerControlTarget(48) }
+            Button { togglePanel(.speed) } label: { Text(Self.speedLabel(speed)).font(.system(size: 20, weight: .semibold)).playerControlTarget(44) }
                 .accessibilityLabel("倍速")
                 .accessibilityIdentifier("player.panel.speed").disabled(session.isLive)
-        }.buttonStyle(PlayerToolbarButtonStyle())
+        }.buttonStyle(PlayerToolbarButtonStyle(glyph: 20))
     }
 
     private var panelButtons: some View {

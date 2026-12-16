@@ -299,10 +299,12 @@ struct PlayerToolbarButtonStyle: ButtonStyle {
     /// word and the symbols beside it read as one row.
     static let glyphSize: CGFloat = 24
     var selected = false
+    /// Build 106: transport row (prev/play/next/speed) one size down, 20.
+    var glyph: CGFloat = glyphSize
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: Self.glyphSize, weight: .medium))
+            .font(.system(size: glyph, weight: .medium))
             .frame(minWidth: 44, minHeight: 44)
             .foregroundStyle(.white.opacity(enabled ? 0.96 : 0.3))
             .background(selected ? Color.accentColor.opacity(0.2) : Color.white.opacity(configuration.isPressed ? 0.12 : 0),
