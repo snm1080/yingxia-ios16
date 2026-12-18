@@ -35,6 +35,14 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
     @PerceptionIgnored private var lastRelTime = 0.0
     @PerceptionIgnored private var lastDuration = 0.0
     @PerceptionIgnored private var lastTransport = ""
+    /// Build 118 (WebHTV CastAutoNext parity): the local player's known
+    /// episode duration, armed with the cast. Renderers behind the LAN
+    /// relay often report TrackDuration 0:00:00 / a frozen RelTime, so
+    /// near-end cannot rely on renderer position alone — WebHTV falls
+    /// back to wall-clock >= 90% of the known duration.
+    @PerceptionIgnored private var knownDuration = 0.0
+    @PerceptionIgnored private var startPosition = 0.0
+    @PerceptionIgnored private var pollSeq = 0
 
     // MARK: Discovery
 
@@ -63,11 +71,13 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
 
     // MARK: Casting
 
-    func cast(_ channel: Channel, position: Double, to renderer: DLNARenderer,
+    func cast(_ channel: Channel, position: Double, knownDuration: Double, to renderer: DLNARenderer,
               nextProvider: @escaping @MainActor (Channel) async -> Channel?) {
         stopPolling()
         self.renderer = renderer
         self.nextProvider = nextProvider
+        self.knownDuration = knownDuration
+        self.startPosition = position
         issue = nil
         Task { [weak self] in
             guard let self else { return }
@@ -109,17 +119,25 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
         current = channel
         castingTitle = channel.name
         castStarted = Date(); sawPlaying = false; lastRelTime = position; lastDuration = 0; lastTransport = ""
-        Diagnostics.shared.record(.info, "dlna", "pushed title=\(channel.name) mime=\(mime) pos=\(Int(position))")
+        pollSeq = 0
+        Diagnostics.shared.record(.info, "dlna",
+            "pushed title=\(channel.name) mime=\(mime) pos=\(Int(position)) knownDur=\(Int(knownDuration))")
     }
 
-    /// 连播: poll transport state; a renderer that was playing and stops at
-    /// (near) the end gets the next episode pushed, like WebHTV's cast连播.
+    /// 连播, rebuilt on WebHTV's CastAutoNext rules (build 118): poll
+    /// transport + position every 4s; a natural end is PLAYING ->
+    /// STOPPED/NO_MEDIA_PRESENT with the last position at the tail
+    /// (<=10s left or >=95%), or — when the renderer reports no usable
+    /// duration/position behind the relay — wall-clock reaching >=90%
+    /// of the known episode duration. Every poll is logged so the
+    /// transport sequence is visible in a diagnostics export.
     private func startPolling() {
         stopPolling()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(4))
                 guard let self, let renderer = self.renderer, let current = self.current else { return }
+                self.pollSeq += 1
                 let state = try? await DLNASOAP.action(renderer, "GetTransportInfo",
                                                        arguments: [("InstanceID", "0")])
                 let transport = state?["CurrentTransportState"] ?? ""
@@ -132,33 +150,56 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
                     }
                     if let dur = info["TrackDuration"].flatMap(Self.parseClock), dur > 0 { self.lastDuration = dur }
                 }
-                if transport != self.lastTransport {
-                    self.lastTransport = transport
-                    Diagnostics.shared.record(.info, "dlna",
-                        "transport=\(transport) rel=\(Int(self.lastRelTime)) dur=\(Int(self.lastDuration)) sawPlaying=\(self.sawPlaying)")
-                }
                 let elapsed = Date().timeIntervalSince(self.castStarted)
-                let nearEnd = self.lastDuration > 0 && self.lastRelTime >= self.lastDuration - 20
-                let endedUnknown = self.lastDuration == 0 && elapsed > 90
-                // 4XVR-class renderers end as STOPPED or NO_MEDIA_PRESENT;
-                // some park at PAUSED_PLAYBACK on the last frame.
+                Diagnostics.shared.record(.info, "dlna",
+                    "poll #\(self.pollSeq) transport=\(transport.isEmpty ? "?" : transport) rel=\(Int(self.lastRelTime)) dur=\(Int(self.lastDuration)) knownDur=\(Int(self.knownDuration)) elapsed=\(Int(elapsed)) sawPlaying=\(self.sawPlaying)")
+                self.lastTransport = transport
                 let ended = transport == "STOPPED" || transport == "NO_MEDIA_PRESENT"
-                    || (transport == "PAUSED_PLAYBACK" && nearEnd)
-                guard ended, self.sawPlaying, elapsed > 20, nearEnd || endedUnknown else { continue }
+                    || (transport == "PAUSED_PLAYBACK" && self.isNearEnd(elapsed: elapsed))
+                guard ended else { continue }
+                // WebHTV start grace: STOPPED before first PLAYING within
+                // 20s is the renderer still opening the stream.
+                if !self.sawPlaying && elapsed < 20 { continue }
+                guard self.sawPlaying, self.isNearEnd(elapsed: elapsed) else {
+                    Diagnostics.shared.record(.info, "dlna",
+                        "stopped but not natural end sawPlaying=\(self.sawPlaying) rel=\(Int(self.lastRelTime))/\(Int(self.lastDuration)) elapsed=\(Int(elapsed))")
+                    continue
+                }
                 guard let next = await self.nextProvider?(current) else {
                     Diagnostics.shared.record(.info, "dlna", "ended, no next episode")
                     self.stopCasting()
                     return
                 }
                 Diagnostics.shared.record(.info, "dlna", "auto-next \(next.name)")
+                // Next episode's duration is unknown locally (WebHTV
+                // re-arms with 0). Keep this episode's as the estimate:
+                // the wall-clock check only gates a STOPPED, so an
+                // over-estimate cannot fire early, while 0 would leave
+                // the chain blind if the renderer reports no duration.
+                if self.lastDuration > 0 { self.knownDuration = self.lastDuration }
+                self.startPosition = 0
                 do { try await self.push(next, position: 0) }
                 catch {
+                    Diagnostics.shared.failure("dlna", "auto-next push", error)
                     self.issue = "连播下一集失败：\(error.localizedDescription)"
                     self.stopCasting()
                     return
                 }
             }
         }
+    }
+
+    /// WebHTV isNearEndLocked, plus its wall-clock fallback applied even
+    /// when the renderer reports a duration but a frozen position.
+    private func isNearEnd(elapsed: Double) -> Bool {
+        if lastDuration > 0, lastRelTime > 0,
+           lastDuration - lastRelTime <= 10 || lastRelTime * 100 >= lastDuration * 95 {
+            return true
+        }
+        if knownDuration > 0 {
+            return startPosition + elapsed >= knownDuration * 0.9
+        }
+        return false
     }
 
     private func stopPolling() { pollTask?.cancel(); pollTask = nil }

@@ -1373,7 +1373,14 @@ import TVCore
     /// stays on the original episode (paused); the cast chain walks history
     /// contexts within the same catalog scope.
     func castNextChannel(after channel: Channel) async -> Channel? {
-        guard let catalog = catalog(for: channel), let next = nextEpisode(after: channel) else { return nil }
+        guard let catalog = catalog(for: channel) else {
+            Diagnostics.shared.record(.info, "dlna", "next: no catalog for \(channel.name)")
+            return nil
+        }
+        guard let next = nextEpisode(after: channel) else {
+            Diagnostics.shared.record(.info, "dlna", "next: no next episode after \(channel.name)")
+            return nil
+        }
         do {
             let resolved = try await catalog.client.playback(next)
             return episodeChannel(resolved, video: catalog.video, episode: next, client: catalog.client)

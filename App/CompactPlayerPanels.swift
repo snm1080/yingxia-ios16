@@ -61,7 +61,8 @@ struct CompactPlayerCastingPanel: View {
                 ForEach(dlna.renderers) { renderer in
                     WithPerceptionTracking {
                         Button {
-                            dlna.cast(channel, position: session.isLive ? 0 : session.position, to: renderer) { current in
+                            dlna.cast(channel, position: session.isLive ? 0 : session.position,
+                                knownDuration: session.isLive ? 0 : session.duration, to: renderer) { current in
                                 await store.castNextChannel(after: current)
                             }
                             session.engine.pause()
