@@ -469,7 +469,12 @@ final class DanmakuEngine: @unchecked Sendable {
             }
             guard let layout else { return [] }
             let lane = layout.laneHeight
+            // Same rotation-invariant reference as restart() on iOS.
+            #if os(iOS)
+            let top = max(size.width, size.height) * 4 / 720
+            #else
             let top = size.height * 4 / 720
+            #endif
             var sprites: [Sprite] = []
             for index in active.indices {
                 let item = active[index]
@@ -575,10 +580,20 @@ final class DanmakuEngine: @unchecked Sendable {
     private func restart(at time: Double, size: CGSize, area: DanmakuArea, textScale: Double) {
         reloadedConsumed.removeAll(keepingCapacity: true)
         self.size = size; self.area = area; self.textScale = textScale
-        // MacCat measures on a 1280x720 stage. Keep its font/pitch/area relation
-        // when the iPhone rotates instead of independently inflating its text.
+        // MacCat measures on a 1280x720 stage. The font factor
+        // min(width/1280, height/720) and the pitch factor height/720 move in
+        // opposite directions on rotation: on the 768x1024 iPad the font grew
+        // 30 -> 40 pt while the lane pitch shrank 49.8 -> 37.3 pt going
+        // landscape (build 112 report). On iOS both factors derive from the
+        // short/long sides instead, so rotation keeps the portrait metrics
+        // exactly; tvOS/macOS surfaces never rotate and keep the stage fit.
+        #if os(iOS)
+        let stageScale = min(size.width, size.height) / 1280
+        let verticalScale = max(size.width, size.height) / 720
+        #else
         let stageScale = min(size.width / 1280, size.height / 720)
         let verticalScale = size.height / 720
+        #endif
         fontSize = 22 * textScale * stageScale
         let spacing = max(-28, min(32, preferences?.spacing ?? 7))
         // The lane pitch is the text size plus the user's spacing, nothing else.
@@ -602,7 +617,7 @@ final class DanmakuEngine: @unchecked Sendable {
         // the point-size surface the code assumes predicts a ~21 pt pitch at
         // spacing -28, while the device rendered ~80 pt rows).
         Diagnostics.shared.record(.info, "danmaku.layout",
-            "size=\(Int(size.width))x\(Int(size.height)) spacing=\(spacing) textScale=\(textScale) stagePitch=\(stagePitch) laneHeight=\(stagePitch * verticalScale) lanes=\(layout?.scrollLanes ?? 0)")
+            "size=\(Int(size.width))x\(Int(size.height)) spacing=\(spacing) textScale=\(textScale) fontSize=\(fontSize) stagePitch=\(stagePitch) laneHeight=\(stagePitch * verticalScale) lanes=\(layout?.scrollLanes ?? 0)")
         active = []
         reconstructionTime = time
         var effectLow = 0, effectHigh = positioned.count
