@@ -568,7 +568,7 @@ final class DLNARelay: @unchecked Sendable {
 // MARK: - SenPlayer
 
 enum SenPlayerHandoff {
-    static var installed: Bool {
+    @MainActor static var installed: Bool {
         URL(string: "senplayer://").map { UIApplication.shared.canOpenURL($0) } ?? false
     }
 
