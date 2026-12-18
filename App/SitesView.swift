@@ -1251,6 +1251,13 @@ struct SiteView: View {
                     else { query = initialQuery; await search(); await browser.loadCategories(client: client) }
                 }
             }
+            // Build 109: warm the first entries' details in the background
+            // so opening one is instant. Keyed on the head ids only, so
+            // paging in more of the same list does not re-queue; the
+            // coordinator dedupes against cache and in-flight prefetches.
+            .appOnChange(of: browser.videos.prefix(DetailPrefetch.listLimit).map(\.id)) { _, _ in
+                DetailPrefetch.shared.prefetch(client: client, videos: browser.videos)
+            }
         }
     }
     private var pageActive: Bool {
@@ -2685,14 +2692,39 @@ struct VideoDetailView: View {
         let episode = detail?.episodes.first { $0.id == loadingEpisode }
         return episode.map { L10n.text("Getting the video link for %@…", EpisodeRow.title($0.name)) } ?? L10n.text("Getting the video link…")
     }
+    /// Build 109: cache first, then join an in-flight list prefetch for
+    /// this title instead of a second request, else fetch fresh and cache
+    /// it now (not only at playback). The tag lands in the diagnostics
+    /// line so a cold open, a prefetched open and a joined open can be
+    /// told apart in Sam's export.
+    private func fetchDetail() async throws -> (video: Video, prefetch: String) {
+        if let preloaded { return (preloaded, "preloaded") }
+        let cacheable = client.site.type == 3 || client.site.type == 4
+        if cacheable, let cached = client.cachedDetail(video.id) { return (cached, "hit") }
+        var joined = false
+        if let task = DetailPrefetch.shared.join(client: client, id: video.id) {
+            joined = true
+            do { return (try await task.value, "join") }
+            catch {
+                // Prefetch failure is silent background noise; the page
+                // the viewer actually opened retries once on its own.
+                if Task.isCancelled { throw error }
+                if cacheable, let cached = client.cachedDetail(video.id) { return (cached, "hit") }
+            }
+        }
+        let value = try await client.detail(video.id)
+        client.storeDetailCache(value)
+        return (value, joined ? "join-miss" : "miss")
+    }
     private func loadDetail() async {
         guard !busy else { return }
         busy = true; error = nil
         defer { busy = false }
         do {
-            let value: Video
-            if let preloaded { value = preloaded }
-            else { value = try await client.detail(video.id, cached: client.site.type == 3 || client.site.type == 4) }
+            let started = Date()
+            let (value, prefetch) = try await fetchDetail()
+            Diagnostics.shared.record(.info, "catalog",
+                "detail load ms=\(Int(Date().timeIntervalSince(started) * 1000)) prefetch=\(prefetch) source=\(client.site.key)")
             try Task.checkCancellation()
             // Worked out once, off the main thread: a line can hold thousands of episodes.
             let episodes = value.episodes

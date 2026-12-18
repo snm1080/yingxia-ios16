@@ -316,14 +316,26 @@ struct LocalAppNavigation: View {
         if let config = store.subscription {
             let sites = store.orderedSites(config).filter { !$0.isBuiltIn }
             let available = sites.map { selection(for: $0, origin: config.origin) }
-            // The remembered kind first, then the other kind, so a deleted last
-            // site still lands on the other kind's last site instead of the panel.
-            for preference in kind == "python" ? ["lastPython", "lastSite"] : ["lastSite", "lastPython"] {
-                if let desired = LocalHomeSourceSelection.destination(preference, available: available, defaults: defaults),
-                   let site = sites.first(where: { selection(for: $0, origin: config.origin) == desired }) {
-                    select(site)
-                    return
-                }
+            // Build 109: adding a subscription enables it and disables the
+            // previous one, so the remembered site is gone while the other
+            // kind's (python) still resolves — Home jumped to python. The
+            // remembered kind wins while it still has sites: its saved
+            // site, else its first site (the new subscription's first
+            // item). The other kind is only the fallback when the
+            // remembered kind has no sites at all.
+            let wantPython = kind == "python"
+            let preferences = wantPython ? ["lastPython", "lastSite"] : ["lastSite", "lastPython"]
+            func remembered(_ preference: String) -> Site? {
+                guard let desired = LocalHomeSourceSelection.destination(preference, available: available, defaults: defaults)
+                else { return nil }
+                return sites.first { selection(for: $0, origin: config.origin) == desired }
+            }
+            if let site = remembered(preferences[0])
+                ?? sites.first(where: { (store.localSourceGroup(for: $0) == .python) == wantPython })
+                ?? remembered(preferences[1])
+                ?? sites.first {
+                select(site)
+                return
             }
         }
         openHomeSources()

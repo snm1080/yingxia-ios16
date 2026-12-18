@@ -555,19 +555,40 @@ public struct CatalogClient: Sendable {
                      episodes: [.init(id: "push-" + String(PluginChecksum.sha256(Data(input.utf8)).prefix(24)), name: "播放", address: input, flag: "push", videoID: id)],
                      area: listing?.area, director: listing?.director, actor: listing?.actor)
     }
+    /// The detail-v2 cache scope for one title: the same identity history
+    /// keys on (`PlaybackHistoryContext.id`), so a detail cached while
+    /// browsing is the one playback later reads, and vice versa.
+    public func detailCacheScope(_ id: String) -> String {
+        EpisodeSkipSettings.scope(origin: origin, source: site.sourceKey, video: id)
+    }
+    /// A detail cached earlier (browsing, prefetch or playback), if still fresh.
+    public func cachedDetail(_ id: String) -> Video? {
+        // Build 69: the cache key carries a version so details cached by
+        // earlier builds — episode addresses with a dead worker's port
+        // written into them — are never read again. The TTL was only six
+        // hours; the bump costs one refetch per title.
+        guard let data = MediaCache.shared.data(for: "detail-v2", kind: .catalog, scope: detailCacheScope(id)),
+              let video = try? JSONDecoder().decode(Video.self, from: data), video.id == id else { return nil }
+        return video
+    }
+    /// Build 109: a detail fetched while browsing (or prefetched from a
+    /// list) is cached at once, not only when playback starts, so opening
+    /// the same title again within the TTL is instant. Only type 3/4
+    /// sources read the cache (`detail(cached:)` callers), so only they
+    /// write it. Callers store fresh fetches only — re-storing a cache hit
+    /// would keep extending the TTL and stale episode addresses alive.
+    public func storeDetailCache(_ video: Video) {
+        guard site.type == 3 || site.type == 4, let data = try? JSONEncoder().encode(video) else { return }
+        MediaCache.shared.store(data, for: "detail-v2", kind: .catalog, scope: detailCacheScope(video.id),
+                                ttl: 6 * 3600, ticket: MediaCache.shared.ticket())
+    }
     public func detail(_ id: String, cached: Bool = false) async throws -> Video {
         if let pushInput { return try await pushDetail(pushInput) }
         if LocalMediaLibrary.isLocalSource(site.key) {
             guard let video = LocalMediaLibrary.shared.video(sourceKey: site.key, id: id) else { throw TVError.unsupported("本地媒体记录不存在，请重新打开媒体") }
             return video
         }
-        let scope = EpisodeSkipSettings.scope(origin: origin, source: site.sourceKey, video: id)
-        // Build 69: the cache key carries a version so details cached by
-        // earlier builds — episode addresses with a dead worker's port
-        // written into them — are never read again. The TTL was only six
-        // hours; the bump costs one refetch per title.
-        if cached, let data = MediaCache.shared.data(for: "detail-v2", kind: .catalog, scope: scope),
-           let video = try? JSONDecoder().decode(Video.self, from: data), video.id == id { return video }
+        if cached, let video = cachedDetail(id) { return video }
         var json = try await request(["ac": "detail", "ids": id])
         if let list = json["list"]?.array {
             json["list"] = .array(list.map { item in

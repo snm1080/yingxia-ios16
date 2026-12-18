@@ -6,6 +6,8 @@ import TVCore
 struct PlaybackHistoryView: View {
     @Environment(Store.self) private var store
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.openHistoryDetails) private var openDetails
+    @Environment(\.openRoute) private var openRoute
     #if os(iOS)
     @Environment(\.isLocalPageActive) private var isPageActive
     #endif
@@ -65,6 +67,19 @@ struct PlaybackHistoryView: View {
         store.resume(entry, mode: mode)
     }
 
+    /// Build 109: tapping a history row opens the detail page (Continue
+    /// there resumes at the saved position); the row's explicit
+    /// 继续观看/从头播放 buttons still play directly. A title whose
+    /// source is gone falls back to resume's error.
+    private func openDetailsPage(_ entry: PlaybackHistoryEntry) {
+        guard canInteract else { return }
+        if let client = store.historyClient(entry), openDetails != nil || openRoute != nil {
+            store.cancelResume()
+            let route = Route { AnyView(VideoDetailView(video: entry.listVideo, client: client, resume: entry)) }
+            if let openDetails { openDetails(route) } else { openRoute?(route) }
+        } else { resume(entry) }
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
@@ -95,7 +110,7 @@ struct PlaybackHistoryView: View {
     }
     private func historyRow(_ entry: PlaybackHistoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button { resume(entry) } label: {
+            Button { openDetailsPage(entry) } label: {
                 HStack(alignment: .top, spacing: 12) {
                     HistoryPoster(entry: entry)
                         .frame(width: 54, height: 78).clipped().clipShape(RoundedRectangle(cornerRadius: 7))
@@ -176,9 +191,9 @@ struct WatchingHistoryCard: View {
 
     var body: some View {
         WithPerceptionTracking {
-            Button { resume() } label: { HistoryCardLabel(entry: entry, details: true) }
+            Button { openDetailsPage() } label: { HistoryCardLabel(entry: entry, details: true) }
                 .cardButton()
-                .accessibilityIdentifier("history.resume." + entry.context.videoID)
+                .accessibilityIdentifier("history.details." + entry.context.videoID)
                 .overlay(alignment: .topTrailing) {
                     WithPerceptionTracking {
                         HStack(spacing: 6) {
@@ -206,9 +221,20 @@ struct WatchingHistoryCard: View {
         store.resume(entry, mode: mode)
     }
 
+    /// Build 109: card tap opens the detail page, as in the list layout;
+    /// the badge buttons keep 从头播放 and details. Source gone: resume
+    /// reports why it cannot play.
+    private func openDetailsPage() {
+        guard canInteract else { return }
+        if let route = detailsRoute {
+            store.cancelResume()
+            if let openDetails { openDetails(route) } else { openRoute?(route) }
+        } else { resume() }
+    }
+
     private var detailsRoute: Route? {
         guard openDetails != nil || openRoute != nil, let client = store.historyClient(entry) else { return nil }
-        return Route { AnyView(VideoDetailView(video: entry.listVideo, client: client)) }
+        return Route { AnyView(VideoDetailView(video: entry.listVideo, client: client, resume: entry)) }
     }
 }
 

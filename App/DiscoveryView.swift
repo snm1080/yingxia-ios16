@@ -1287,8 +1287,16 @@ struct RecommendationsView: View {
     /// Until the user picks a source, default to the first in strategy order, so opening the app
     /// does not start the JVM when a standard API or script source is available. A source paused for
     /// failing (`SourceHealth.paused`) is passed over unless it is the viewer's pick.
+    /// Build 109: when the picked source is gone — adding a subscription
+    /// disables the previous one — the fallback also passes over python
+    /// sources while a subscription source remains: python entries sit
+    /// earlier in the merged order than a just-added subscription, so the
+    /// home default jumped to a python item instead of the new
+    /// subscription's first item. An explicit python pick still wins
+    /// above, and python is the fallback when nothing else remains.
     private var site: Site? {
         sites.first(where: { $0.key == sourceKey })
+            ?? sites.first(where: { !SourceHealth.shared.paused($0, origin: config.origin) && store.localSourceGroup(for: $0) != .python })
             ?? sites.first(where: { !SourceHealth.shared.paused($0, origin: config.origin) }) ?? sites.first
     }
     private var requestID: String { "\(config.origin)|\(config.importedAt)|\(site?.key ?? "")|\(revision)|\(model.resetRevision)" }

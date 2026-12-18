@@ -27,7 +27,7 @@ struct HistoryCard: View {
 
     var body: some View {
         WithPerceptionTracking {
-            Button { resume() } label: { HistoryCardLabel(entry: entry) }
+            Button { openDetailsPage() } label: { HistoryCardLabel(entry: entry) }
                 .cardButton()
                 #if os(iOS)
                 .highPriorityGesture(LongPressGesture(minimumDuration: 0.5, maximumDistance: 10).onEnded { _ in
@@ -58,8 +58,24 @@ struct HistoryCard: View {
                 .contextMenu { WithPerceptionTracking { menu } }
                 #endif
                 .disabled(!canInteract)
-                .accessibilityIdentifier("history.resume." + entry.context.videoID)
+                .accessibilityIdentifier("history.details." + entry.context.videoID)
         }
+    }
+
+    /// Build 109: tapping a history card opens the title's detail page
+    /// (where Continue resumes at the saved position) instead of playing
+    /// at once. The long-press menu keeps direct 继续观看/从头播放. When
+    /// the source is gone no detail can open, so the tap falls back to
+    /// resume, which reports why it cannot play.
+    private func openDetailsPage() {
+        guard canInteract else { return }
+        #if os(iOS)
+        guard !actionsShown else { return }
+        #endif
+        if let route = detailsRoute {
+            store.cancelResume()
+            if let openDetails { openDetails(route) } else { openRoute?(route) }
+        } else { resume() }
     }
 
     private func resume(mode: PlaybackResumeMode = .resume) {
@@ -113,7 +129,7 @@ struct HistoryCard: View {
 
     private var detailsRoute: Route? {
         guard openDetails != nil || openRoute != nil, let client = store.historyClient(entry) else { return nil }
-        return Route { AnyView(VideoDetailView(video: entry.listVideo, client: client)) }
+        return Route { AnyView(VideoDetailView(video: entry.listVideo, client: client, resume: entry)) }
     }
 
     #if !os(iOS)

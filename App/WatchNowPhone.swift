@@ -309,21 +309,25 @@ private struct WatchNowPhoneHero: View {
         .frame(width: width, height: height)
         .contentShape(Rectangle())
         // The cover itself opens the title too, as Discover's hero does.
-        .onTapGesture { resume(entry) }
+        .onTapGesture { openDetails(entry) }
     }
 
-    /// On an iPhone the title's watch page opens and resumes it at the top, as a Continue Watching card does.
+    /// The explicit Resume button still plays directly.
     private func resume(_ entry: PlaybackHistoryEntry) {
-        #if os(macOS)
         store.resume(entry)
-        #else
-        if WatchPage.applies(horizontalSizeClass, verticalSizeClass), let openRoute, let client = store.historyClient(entry) {
+    }
+
+    /// Build 109: tapping the cover — the history record itself — opens
+    /// the detail page, where Continue resumes at the saved position,
+    /// instead of playing at once. Source gone: resume reports why.
+    private func openDetails(_ entry: PlaybackHistoryEntry) {
+        if let openRoute, let client = store.historyClient(entry) {
+            store.cancelResume()
             let video = entry.listVideo
             openRoute(Route { AnyView(VideoDetailView(video: video, client: client, resume: entry)) })
         } else {
             store.resume(entry)
         }
-        #endif
     }
 
     #if os(macOS)

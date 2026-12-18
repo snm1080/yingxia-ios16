@@ -223,13 +223,13 @@ private struct WatchNowTVHero: View {
         }
     }
 
-    /// One dot a title; focus shows it, Select resumes it.
+    /// One dot a title; focus shows it, Select opens its detail page (build 109: history taps open details, the Resume button still plays).
     private var dots: some View {
         HStack(spacing: 0) {
             ForEach(entries.indices, id: \.self) { index in
                 WithPerceptionTracking {
                     let shown = entries[index].id == entry.id
-                    Button { store.resume(entries[index]) } label: {
+                    Button { openDetailsPage(entries[index]) } label: {
                         Circle().fill(.white.opacity(shown ? 1 : 0.35))
                             .frame(width: focus == .page(index) ? 13 : 8, height: focus == .page(index) ? 13 : 8)
                             .frame(width: 28, height: 48).contentShape(Rectangle())
@@ -250,10 +250,17 @@ private struct WatchNowTVHero: View {
 
     private var isPage: Bool { if case .page = focus { true } else { false } }
 
+    private func openDetailsPage(_ entry: PlaybackHistoryEntry) {
+        if let route = detailsRoute(entry) {
+            store.cancelResume()
+            openDetails?(route)
+        } else { store.resume(entry) }
+    }
+
     private func detailsRoute(_ entry: PlaybackHistoryEntry) -> Route? {
         guard openDetails != nil, let client = store.historyClient(entry) else { return nil }
         let video = entry.listVideo
-        return Route { AnyView(VideoDetailView(video: video, client: client)) }
+        return Route { AnyView(VideoDetailView(video: video, client: client, resume: entry)) }
     }
 }
 
