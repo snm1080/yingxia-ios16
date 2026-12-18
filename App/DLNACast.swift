@@ -56,53 +56,7 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
             self.discovering = false
             Diagnostics.shared.record(.info, "dlna", "discovery locations=\(locations.count) renderers=\(found.count)")
             if found.isEmpty {
-                self.issue = "未发现 DLNA 设备。确认设备已开启 DLNA 投屏（如 4XVR 设置里的「DLNA投屏」开关）且与本机同一 Wi-Fi，或在下方手动输入设备 IP。"
-            }
-        }
-    }
-
-    /// Manual fallback: ask the typed IP directly with unicast M-SEARCH
-    /// (the reply carries the real description URL, whatever port/path the
-    /// renderer uses — 4XVR included), then probe common description paths
-    /// in parallel if it stays silent.
-    func addManual(host: String) {
-        let host = host.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty else { return }
-        discovering = true; issue = nil
-        Task { [weak self] in
-            var renderer: DLNARenderer?
-            for location in await DLNADiscovery.search(hosts: [host]) {
-                if let found = await DLNADiscovery.describe(location) { renderer = found; break }
-            }
-            if renderer == nil {
-                let ports = [49152, 49153, 49154, 4004, 1900, 8080, 8200, 1400, 2870, 8008,
-                             9080, 7777, 9000, 55001, 60000, 10243, 38400]
-                let paths = ["/description.xml", "/dmr.xml", "/rootDesc.xml", "/upnp/description.xml",
-                             "/DeviceDescription.xml", "/description/device.xml", "/ssdp/device-desc.xml",
-                             "/upnp/devices/MediaRenderer/description.xml"]
-                renderer = await withTaskGroup(of: DLNARenderer?.self) { group in
-                    for port in ports {
-                        for path in paths {
-                            guard let url = URL(string: "http://\(host):\(port)\(path)") else { continue }
-                            group.addTask { await DLNADiscovery.describe(url, timeout: 1.5) }
-                        }
-                    }
-                    for await found in group where found != nil {
-                        group.cancelAll()
-                        return found
-                    }
-                    return nil
-                }
-            }
-            guard let self else { return }
-            self.discovering = false
-            if let renderer {
-                if !self.renderers.contains(where: { $0.id == renderer.id }) {
-                    self.renderers.append(renderer)
-                }
-                UserDefaults.standard.set(host, forKey: "dlnaManualHost")
-            } else {
-                self.issue = "在 \(host) 未找到 DLNA 渲染器，确认 IP 正确且设备已开启 DLNA 投屏开关（如 4XVR 设置里的「DLNA投屏」）。"
+                self.issue = "未发现 DLNA 设备。确认设备已开启 DLNA 投屏且与本机同一 Wi-Fi。"
             }
         }
     }

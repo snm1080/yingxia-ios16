@@ -17,7 +17,6 @@ struct CompactPlayerCastingPanel: View {
     @State private var work: Task<Void, Never>?
     @State private var connectedDisplay = false
     private var dlna: DLNACastController { store.dlnaCast }
-    @State private var manualHost = UserDefaults.standard.string(forKey: "dlnaManualHost") ?? ""
     var body: some View {
         WithPerceptionTracking {
             VStack(alignment: .leading, spacing: 14) {
@@ -75,13 +74,6 @@ struct CompactPlayerCastingPanel: View {
                             }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
-                }
-                HStack(spacing: 10) {
-                    TextField("电视 IP（搜不到时手动输入）", text: $manualHost)
-                        .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                        .textFieldStyle(LocalGlassTextFieldStyle()).font(.system(size: 16))
-                    Button("添加") { dlna.addManual(host: manualHost) }.font(.system(size: 16))
-                        .disabled(manualHost.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 if let dlnaIssue = dlna.issue {
                     Text(dlnaIssue).font(.system(size: 16)).foregroundStyle(.orange)
