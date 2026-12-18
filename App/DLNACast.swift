@@ -254,140 +254,222 @@ enum DLNADiscovery {
         }
     }
 
+    // Build 114: ported from upstream jo32 DLNA.swift collectLocations.
+    // Differences from 113 that mattered: unicast M-SEARCH carries no MX
+    // (UPnP 1.1; some renderers ignore unicast searches with MX), sends go
+    // out in batches of 32 interleaved with reads (113 blasted ~1000
+    // packets then read, losing replies to a full receive buffer), the
+    // socket is bound with IP_MULTICAST_IF pinned to the LAN interface
+    // (VPN default route otherwise swallows it), interface choice is
+    // en*/bridge up+non-loopback, and neighbours cover up to a /22.
+    // Upstream signed builds also carry the multicast entitlement
+    // (com.apple.developer.networking.multicast, Apple-approved managed
+    // capability); this unsigned build cannot, so unicast always runs.
     private static func searchBlocking(hosts: [String]?) -> [URL] {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
-        var broadcast: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: 0, tv_usec: 300_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        let targets = ["urn:schemas-upnp-org:device:MediaRenderer:1",
-                       "urn:schemas-upnp-org:device:MediaRenderer:2",
-                       "urn:schemas-upnp-org:service:AVTransport:1",
-                       "upnp:rootdevice", "ssdp:all"]
-        func send(_ host: String, _ target: String) {
-            let message = "M-SEARCH * HTTP/1.1\r\nHOST: \(host):1900\r\n" +
-                "MAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
-                "USER-AGENT: iOS UPnP/1.1 Yingxia/1.0\r\nST: \(target)\r\n\r\n"
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(1900).bigEndian
-            addr.sin_addr.s_addr = inet_addr(host)
-            _ = message.withCString { ptr in
-                withUnsafePointer(to: &addr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        sendto(fd, ptr, strlen(ptr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
+        var any = sockaddr_in()
+        any.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        any.sin_family = sa_family_t(AF_INET)
+        any.sin_addr = in_addr(s_addr: INADDR_ANY)
+        _ = withUnsafePointer(to: &any) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        let sweep = hosts ?? subnetHosts()
-        for round in 0..<2 {
-            if hosts == nil {
-                for host in ["239.255.255.250", "255.255.255.255"] {
-                    for target in targets { send(host, target) }
-                }
-            }
-            for host in sweep {
-                send(host, targets[0])
-                send(host, targets[4])
-            }
-            if round == 0 { usleep(400_000) }
+        var rcvbuf: Int32 = 1 << 20
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
+        let interface = localInterface()
+        if let interface {
+            var outgoing = in_addr(s_addr: inet_addr(interface.address))
+            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &outgoing, socklen_t(MemoryLayout<in_addr>.size))
         }
-        var locations: [URL] = []
-        var replies = 0
-        let deadline = Date().addingTimeInterval(hosts == nil ? 4.5 : 3)
+        var ttl: UInt8 = 2
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<UInt8>.size))
+
+        func send(_ text: String, to host: String) -> Bool {
+            var destination = sockaddr_in()
+            destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            destination.sin_family = sa_family_t(AF_INET)
+            destination.sin_port = in_port_t(1900).bigEndian
+            destination.sin_addr = in_addr(s_addr: inet_addr(host))
+            let bytes = Array(text.utf8)
+            return withUnsafePointer(to: &destination) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(fd, bytes, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            } == bytes.count
+        }
+        func message(host: String) -> String {
+            var lines = ["M-SEARCH * HTTP/1.1", "HOST: \(host):1900", "MAN: \"ssdp:discover\""]
+            if host == "239.255.255.250" { lines.append("MX: 2") }
+            lines += ["ST: urn:schemas-upnp-org:device:MediaRenderer:1",
+                      "USER-AGENT: iOS/17 UPnP/1.1 Yingxia/1.0", "", ""]
+            return lines.joined(separator: "\r\n")
+        }
+
+        var multicastOK = false
+        if hosts == nil {
+            multicastOK = send(message(host: "239.255.255.250"), to: "239.255.255.250")
+            if multicastOK { _ = send(message(host: "239.255.255.250"), to: "239.255.255.250") }
+            else { Diagnostics.shared.record(.info, "dlna", "multicast search not sent errno=\(errno)") }
+        }
+        var unicast = hosts ?? interface.map { neighbours(of: $0.address, netmask: $0.netmask) } ?? []
+        let sweepCount = unicast.count
+        var refused = 0, refusal: Int32 = 0
+        var locations: [URL] = [], seen = Set<String>(), replies = 0
+        let deadline = Date().addingTimeInterval(hosts == nil ? 6 : 3)
         var buffer = [UInt8](repeating: 0, count: 8192)
         while Date() < deadline {
+            if !unicast.isEmpty {
+                for host in unicast.prefix(32) where !send(message(host: host), to: host) {
+                    refused += 1
+                    if refusal == 0 { refusal = errno }
+                }
+                unicast.removeFirst(min(32, unicast.count))
+            }
+            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, unicast.isEmpty ? 200 : 20) > 0 else { continue }
             let count = recv(fd, &buffer, buffer.count, 0)
             guard count > 0 else { continue }
             replies += 1
-            let text = String(decoding: buffer[..<count], as: UTF8.self)
-            for line in text.split(separator: "\r\n") {
-                let parts = line.split(separator: ":", maxSplits: 1)
-                guard parts.count == 2, parts[0].lowercased() == "location",
-                      let url = URL(string: parts[1].trimmingCharacters(in: .whitespaces)),
-                      !locations.contains(url) else { continue }
-                locations.append(url)
+            let text = String(decoding: buffer[0..<count], as: UTF8.self)
+            guard text.hasPrefix("HTTP/1.1 200") || text.hasPrefix("HTTP/1.0 200") || text.hasPrefix("NOTIFY")
+            else { continue }
+            for line in text.components(separatedBy: "\n") {
+                guard let colon = line.firstIndex(of: ":"),
+                      line[..<colon].trimmingCharacters(in: .whitespaces)
+                        .caseInsensitiveCompare("LOCATION") == .orderedSame else { continue }
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let url = URL(string: value), url.scheme == "http", url.host != nil,
+                   seen.insert(url.absoluteString).inserted {
+                    locations.append(url)
+                }
             }
         }
         Diagnostics.shared.record(.info, "dlna",
-            "search sweep=\(sweep.count) replies=\(replies) locations=\(locations.count)")
+            "search sweep=\(sweepCount) refused=\(refused) errno=\(refusal) replies=\(replies) locations=\(locations.count) multicast=\(multicastOK ? "sent" : "blocked") interface=\(interface?.address ?? "none")")
         return locations
     }
 
-    /// Every usable host address in the Wi-Fi subnet (capped to the /24
-    /// containing this device on wider subnets).
-    private static func subnetHosts() -> [String] {
-        var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
-        defer { freeifaddrs(interfaces) }
-        var chosen: (address: UInt32, mask: UInt32)?
-        var pointer: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = pointer {
-            defer { pointer = current.pointee.ifa_next }
-            guard let addr = current.pointee.ifa_addr,
-                  addr.pointee.sa_family == sa_family_t(AF_INET),
-                  let maskAddr = current.pointee.ifa_netmask else { continue }
-            let name = String(cString: current.pointee.ifa_name)
-            let address = UInt32(bigEndian: addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                $0.pointee.sin_addr.s_addr
-            })
-            let mask = UInt32(bigEndian: maskAddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                $0.pointee.sin_addr.s_addr
-            })
-            guard address != 0, (address >> 24) != 127, mask != 0 else { continue }
-            if name == "en0" { chosen = (address, mask); break }
-            if chosen == nil { chosen = (address, mask) }
+    /// Upstream neighbours(): networks larger than a /22 cut to the /24
+    /// around this device; includes this device itself.
+    private static func neighbours(of address: String, netmask: String) -> [String] {
+        func number(_ text: String) -> UInt32? {
+            let parts = text.split(separator: ".").compactMap { UInt32($0) }
+            guard parts.count == 4, parts.allSatisfy({ $0 < 256 }) else { return nil }
+            return parts.reduce(0) { $0 << 8 | $1 }
         }
-        guard let (address, rawMask) = chosen else { return [] }
-        let mask = rawMask | 0xFFFFFF00  // cap the sweep at a /24
-        let network = address & mask
-        let broadcast = network | ~mask
-        guard broadcast > network + 1 else { return [] }
-        return ((network + 1)..<broadcast).filter { $0 != address }.map {
-            "\($0 >> 24 & 0xFF).\($0 >> 16 & 0xFF).\($0 >> 8 & 0xFF).\($0 & 0xFF)"
+        guard let own = number(address), var mask = number(netmask), mask != 0 else { return [] }
+        if ~mask > 1023 { mask = 0xFFFF_FF00 }
+        let network = own & mask, last = network | ~mask
+        guard last > network + 1 else { return [] }
+        return (network + 1..<last).map { "\($0 >> 24).\($0 >> 16 & 255).\($0 >> 8 & 255).\($0 & 255)" }
+    }
+
+    /// Upstream localInterface(): Wi-Fi/Ethernet (en*/bridge), up,
+    /// non-loopback; a VPN tunnel is never chosen.
+    private static func localInterface() -> (address: String, netmask: String)? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        var found: [(name: String, address: String, netmask: String)] = []
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let entry = pointer.pointee
+            guard let address = entry.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  let mask = entry.ifa_netmask,
+                  entry.ifa_flags & UInt32(IFF_UP) != 0,
+                  entry.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            let name = String(cString: entry.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("bridge") else { continue }
+            found.append((name, numeric(address), numeric(mask)))
         }
+        found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return found.first.map { ($0.address, $0.netmask) }
+    }
+
+    private static func numeric(_ address: UnsafeMutablePointer<sockaddr>) -> String {
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
+                          nil, 0, NI_NUMERICHOST) == 0 else { return "" }
+        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     /// Fetch a device description and pull the AVTransport control URL.
+    /// Upstream parses with XMLParser (embedded-device services included);
+    /// 113's string scan could pick a wrong controlURL.
     static func describe(_ location: URL, timeout: Double = 4) async -> DLNARenderer? {
         var request = URLRequest(url: location, timeoutInterval: timeout)
-        request.setValue("Yingxia/1.0 UPnP/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("Yingxia/1.0 UPnP/1.1", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let xml = String(data: data, encoding: .utf8),
-              xml.contains("AVTransport") else { return nil }
-        let name = tag(xml, "friendlyName") ?? location.host ?? "DLNA 设备"
-        // The AVTransport service block carries its own controlURL.
-        guard let serviceRange = xml.range(of: "AVTransport"),
-              let control = tag(String(xml[serviceRange.lowerBound...]), "controlURL") else { return nil }
-        let base = tag(xml, "URLBase").flatMap(URL.init(string:)) ?? location
-        guard let controlURL = URL(string: control, relativeTo: base)?.absoluteURL else { return nil }
-        let serviceType = tag(String(xml[serviceRange.lowerBound...]), "serviceType")
-            ?? "urn:schemas-upnp-org:service:AVTransport:1"
-        return DLNARenderer(name: name, controlURL: controlURL, serviceType: serviceType)
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let reader = DescriptionReader()
+        let parser = XMLParser(data: data)
+        parser.delegate = reader
+        guard parser.parse() || reader.services.contains(where: { $0.type.contains("AVTransport") }),
+              let service = reader.services.first(where: { $0.type.contains(":service:AVTransport:") }),
+              !service.control.isEmpty else { return nil }
+        let base = reader.urlBase.flatMap(URL.init(string:)) ?? location
+        guard let controlURL = resolve(service.control, against: base) else { return nil }
+        let name = reader.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DLNARenderer(name: name.isEmpty ? (location.host ?? "DLNA 设备") : name,
+                            controlURL: controlURL, serviceType: service.type)
     }
 
-    /// First `<name>…</name>` value, tolerating namespace prefixes and
-    /// attributes some renderers emit (`<upnp:controlURL …>`).
-    private static func tag(_ xml: String, _ name: String) -> String? {
-        var searchFrom = xml.startIndex
-        while let open = xml.range(of: "<", range: searchFrom..<xml.endIndex),
-              let gt = xml.range(of: ">", range: open.upperBound..<xml.endIndex) {
-            let inside = xml[open.upperBound..<gt.lowerBound]
-            let element = inside.split(separator: " ").first.map(String.init) ?? ""
-            if element == name || element.hasSuffix(":\(name)") {
-                guard let close = xml.range(of: "</", range: gt.upperBound..<xml.endIndex) else { return nil }
-                let value = xml[gt.upperBound..<close.lowerBound]
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return value.isEmpty ? nil : value
-            }
-            searchFrom = gt.upperBound
+    /// Upstream resolve(): not URL(string:relativeTo:) — some TVs name
+    /// theirs `_urn:..._control`, which reads as a URL scheme.
+    private static func resolve(_ control: String, against base: URL) -> URL? {
+        let control = control.trimmingCharacters(in: .whitespacesAndNewlines)
+        if control.lowercased().hasPrefix("http://") || control.lowercased().hasPrefix("https://") {
+            return URL(string: control)
         }
-        return nil
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        let parts = control.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let path = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+        if path.hasPrefix("/") { components.path = path }
+        else {
+            let directory = components.path.hasSuffix("/")
+                ? components.path : (components.path as NSString).deletingLastPathComponent
+            components.path = (directory.hasSuffix("/") ? directory : directory + "/") + path
+        }
+        components.query = parts.count > 1 ? String(parts[1]) : nil
+        components.fragment = nil
+        return components.url
     }
+}
+
+/// Upstream DescriptionReader: root name/model/UDN + every service.
+private final class DescriptionReader: NSObject, XMLParserDelegate {
+    struct Service { var type = "", control = "" }
+    var name = "", model = "", udn = ""
+    var urlBase: String?
+    var services: [Service] = []
+    private var service: Service?
+    private var text = ""
+
+    func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?,
+                qualifiedName: String?, attributes: [String: String] = [:]) {
+        text = ""
+        if Self.local(element) == "service" { service = Service() }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?,
+                qualifiedName: String?) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch Self.local(element) {
+        case "friendlyName" where name.isEmpty: name = value
+        case "modelName" where model.isEmpty: model = value
+        case "UDN" where udn.isEmpty: udn = value
+        case "URLBase": urlBase = value
+        case "serviceType": service?.type = value
+        case "controlURL": service?.control = value
+        case "service": if let service { services.append(service) }; service = nil
+        default: break
+        }
+        text = ""
+    }
+    static func local(_ name: String) -> String { name.split(separator: ":").last.map(String.init) ?? name }
 }
 
 // MARK: - SOAP
