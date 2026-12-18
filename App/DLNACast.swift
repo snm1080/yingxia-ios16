@@ -9,7 +9,7 @@ import UIKit
 /// casting panel. LAN only: discovery is SSDP on the local network, the
 /// stream is relayed through a token-guarded HTTP server on this device
 /// (spider streams usually live behind a 127.0.0.1 proxy the TV cannot
-/// reach), and连播 polls the renderer and pushes the next episode.
+/// reach). No auto-next: Sam dropped cast连播 (build 118).
 struct DLNARenderer: Identifiable, Hashable, Sendable {
     let name: String
     let controlURL: URL
@@ -26,23 +26,8 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
 
     @PerceptionIgnored private let relay = DLNARelay()
     @PerceptionIgnored private var discoveryTask: Task<Void, Never>?
-    @PerceptionIgnored private var pollTask: Task<Void, Never>?
     @PerceptionIgnored private var renderer: DLNARenderer?
     @PerceptionIgnored private var current: Channel?
-    @PerceptionIgnored private var nextProvider: (@MainActor (Channel) async -> Channel?)?
-    @PerceptionIgnored private var castStarted = Date.distantPast
-    @PerceptionIgnored private var sawPlaying = false
-    @PerceptionIgnored private var lastRelTime = 0.0
-    @PerceptionIgnored private var lastDuration = 0.0
-    @PerceptionIgnored private var lastTransport = ""
-    /// Build 118 (WebHTV CastAutoNext parity): the local player's known
-    /// episode duration, armed with the cast. Renderers behind the LAN
-    /// relay often report TrackDuration 0:00:00 / a frozen RelTime, so
-    /// near-end cannot rely on renderer position alone — WebHTV falls
-    /// back to wall-clock >= 90% of the known duration.
-    @PerceptionIgnored private var knownDuration = 0.0
-    @PerceptionIgnored private var startPosition = 0.0
-    @PerceptionIgnored private var pollSeq = 0
 
     // MARK: Discovery
 
@@ -71,20 +56,14 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
 
     // MARK: Casting
 
-    func cast(_ channel: Channel, position: Double, knownDuration: Double, to renderer: DLNARenderer,
-              nextProvider: @escaping @MainActor (Channel) async -> Channel?) {
-        stopPolling()
+    func cast(_ channel: Channel, position: Double, to renderer: DLNARenderer) {
         self.renderer = renderer
-        self.nextProvider = nextProvider
-        self.knownDuration = knownDuration
-        self.startPosition = position
         issue = nil
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.push(channel, position: position)
                 self.castingTo = renderer.name
-                self.startPolling()
             } catch {
                 self.issue = "投屏失败：\(error.localizedDescription)"
                 Diagnostics.shared.failure("dlna", "cast", error)
@@ -93,7 +72,6 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
     }
 
     func stopCasting() {
-        stopPolling()
         if let renderer {
             Task { try? await DLNASOAP.action(renderer, "Stop", arguments: [("InstanceID", "0")]) }
         }
@@ -118,102 +96,14 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
         }
         current = channel
         castingTitle = channel.name
-        castStarted = Date(); sawPlaying = false; lastRelTime = position; lastDuration = 0; lastTransport = ""
-        pollSeq = 0
-        Diagnostics.shared.record(.info, "dlna",
-            "pushed title=\(channel.name) mime=\(mime) pos=\(Int(position)) knownDur=\(Int(knownDuration))")
+        Diagnostics.shared.record(.info, "dlna", "pushed title=\(channel.name) mime=\(mime) pos=\(Int(position))")
     }
-
-    /// 连播, rebuilt on WebHTV's CastAutoNext rules (build 118): poll
-    /// transport + position every 4s; a natural end is PLAYING ->
-    /// STOPPED/NO_MEDIA_PRESENT with the last position at the tail
-    /// (<=10s left or >=95%), or — when the renderer reports no usable
-    /// duration/position behind the relay — wall-clock reaching >=90%
-    /// of the known episode duration. Every poll is logged so the
-    /// transport sequence is visible in a diagnostics export.
-    private func startPolling() {
-        stopPolling()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
-                guard let self, let renderer = self.renderer, let current = self.current else { return }
-                self.pollSeq += 1
-                let state = try? await DLNASOAP.action(renderer, "GetTransportInfo",
-                                                       arguments: [("InstanceID", "0")])
-                let transport = state?["CurrentTransportState"] ?? ""
-                if transport == "PLAYING" { self.sawPlaying = true }
-                if let info = try? await DLNASOAP.action(renderer, "GetPositionInfo",
-                                                         arguments: [("InstanceID", "0")]) {
-                    if let rel = info["RelTime"].flatMap(Self.parseClock) {
-                        if rel > self.lastRelTime + 1 { self.sawPlaying = true }
-                        self.lastRelTime = rel
-                    }
-                    if let dur = info["TrackDuration"].flatMap(Self.parseClock), dur > 0 { self.lastDuration = dur }
-                }
-                let elapsed = Date().timeIntervalSince(self.castStarted)
-                Diagnostics.shared.record(.info, "dlna",
-                    "poll #\(self.pollSeq) transport=\(transport.isEmpty ? "?" : transport) rel=\(Int(self.lastRelTime)) dur=\(Int(self.lastDuration)) knownDur=\(Int(self.knownDuration)) elapsed=\(Int(elapsed)) sawPlaying=\(self.sawPlaying)")
-                self.lastTransport = transport
-                let ended = transport == "STOPPED" || transport == "NO_MEDIA_PRESENT"
-                    || (transport == "PAUSED_PLAYBACK" && self.isNearEnd(elapsed: elapsed))
-                guard ended else { continue }
-                // WebHTV start grace: STOPPED before first PLAYING within
-                // 20s is the renderer still opening the stream.
-                if !self.sawPlaying && elapsed < 20 { continue }
-                guard self.sawPlaying, self.isNearEnd(elapsed: elapsed) else {
-                    Diagnostics.shared.record(.info, "dlna",
-                        "stopped but not natural end sawPlaying=\(self.sawPlaying) rel=\(Int(self.lastRelTime))/\(Int(self.lastDuration)) elapsed=\(Int(elapsed))")
-                    continue
-                }
-                guard let next = await self.nextProvider?(current) else {
-                    Diagnostics.shared.record(.info, "dlna", "ended, no next episode")
-                    self.stopCasting()
-                    return
-                }
-                Diagnostics.shared.record(.info, "dlna", "auto-next \(next.name)")
-                // Next episode's duration is unknown locally (WebHTV
-                // re-arms with 0). Keep this episode's as the estimate:
-                // the wall-clock check only gates a STOPPED, so an
-                // over-estimate cannot fire early, while 0 would leave
-                // the chain blind if the renderer reports no duration.
-                if self.lastDuration > 0 { self.knownDuration = self.lastDuration }
-                self.startPosition = 0
-                do { try await self.push(next, position: 0) }
-                catch {
-                    Diagnostics.shared.failure("dlna", "auto-next push", error)
-                    self.issue = "连播下一集失败：\(error.localizedDescription)"
-                    self.stopCasting()
-                    return
-                }
-            }
-        }
-    }
-
-    /// WebHTV isNearEndLocked, plus its wall-clock fallback applied even
-    /// when the renderer reports a duration but a frozen position.
-    private func isNearEnd(elapsed: Double) -> Bool {
-        if lastDuration > 0, lastRelTime > 0,
-           lastDuration - lastRelTime <= 10 || lastRelTime * 100 >= lastDuration * 95 {
-            return true
-        }
-        if knownDuration > 0 {
-            return startPosition + elapsed >= knownDuration * 0.9
-        }
-        return false
-    }
-
-    private func stopPolling() { pollTask?.cancel(); pollTask = nil }
 
     static func clock(_ seconds: Double) -> String {
         let total = max(0, Int(seconds))
         return String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
     }
 
-    static func parseClock(_ text: String) -> Double? {
-        let parts = text.split(separator: ":").compactMap { Double($0) }
-        guard parts.count == 3 else { return nil }
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    }
 
     private static func didl(title: String, url: URL, mime: String) -> String {
         let esc = { (s: String) in s.replacingOccurrences(of: "&", with: "&amp;")

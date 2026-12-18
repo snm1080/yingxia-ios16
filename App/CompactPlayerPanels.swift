@@ -39,7 +39,7 @@ struct CompactPlayerCastingPanel: View {
                 }
                 if let issue { Text(issue).font(.system(size: 16)).foregroundStyle(.orange).accessibilityIdentifier("player.cast.error") }
                 Divider()
-                // Build 112: DLNA casting (LAN only) with连播, plus SenPlayer.
+                // Build 112: DLNA casting (LAN only), plus SenPlayer.
                 HStack(spacing: 10) {
                     Label("DLNA 投屏", systemImage: "tv").font(.system(size: 17, weight: .semibold))
                     Spacer(minLength: 4)
@@ -56,15 +56,11 @@ struct CompactPlayerCastingPanel: View {
                     if let title = dlna.castingTitle {
                         Text(title).font(.system(size: 15)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text("播完自动连播下一集。").font(.system(size: 15)).foregroundStyle(.secondary)
                 }
                 ForEach(dlna.renderers) { renderer in
                     WithPerceptionTracking {
                         Button {
-                            dlna.cast(channel, position: session.isLive ? 0 : session.position,
-                                knownDuration: session.isLive ? 0 : session.duration, to: renderer) { current in
-                                await store.castNextChannel(after: current)
-                            }
+                            dlna.cast(channel, position: session.isLive ? 0 : session.position, to: renderer)
                             session.engine.pause()
                         } label: {
                             HStack(spacing: 10) {

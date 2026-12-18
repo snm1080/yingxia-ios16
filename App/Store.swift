@@ -14,9 +14,7 @@ import TVCore
     let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog()])
     #endif
     let music = MusicPlaybackSession()
-    /// Build 117: DLNA casting outlives the casting panel. It was panel
-    /// @State, so closing the panel destroyed the controller and its
-    /// 连播 poll task — casting worked, auto-next never fired.
+    /// DLNA casting controller lives in Store so it outlives the panel.
     #if os(iOS)
     let dlnaCast = DLNACastController()
     #endif
@@ -1364,28 +1362,6 @@ import TVCore
             return episodeChannel(resolved, video: catalog.video, episode: next, client: catalog.client)
         } catch {
             if !(error is CancellationError) { Diagnostics.shared.failure("catalog", "upcoming episode \(catalog.client.reportContext) flag=\(next.flag)", error) }
-            return nil
-        }
-    }
-
-    /// Build 112 DLNA连播: resolve the episode after `channel` for casting,
-    /// regardless of the local auto-play/prefetch switches. The local player
-    /// stays on the original episode (paused); the cast chain walks history
-    /// contexts within the same catalog scope.
-    func castNextChannel(after channel: Channel) async -> Channel? {
-        guard let catalog = catalog(for: channel) else {
-            Diagnostics.shared.record(.info, "dlna", "next: no catalog for \(channel.name)")
-            return nil
-        }
-        guard let next = nextEpisode(after: channel) else {
-            Diagnostics.shared.record(.info, "dlna", "next: no next episode after \(channel.name)")
-            return nil
-        }
-        do {
-            let resolved = try await catalog.client.playback(next)
-            return episodeChannel(resolved, video: catalog.video, episode: next, client: catalog.client)
-        } catch {
-            Diagnostics.shared.failure("dlna", "next episode flag=\(next.flag)", error)
             return nil
         }
     }
