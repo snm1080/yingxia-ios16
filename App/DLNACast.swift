@@ -392,7 +392,7 @@ final class DLNARelay: @unchecked Sendable {
         }
     }
 
-    private final class ResumeOnce<T>: @unchecked Sendable {
+    private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<T, Error>?
         init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
