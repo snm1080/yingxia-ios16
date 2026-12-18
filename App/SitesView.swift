@@ -1251,16 +1251,6 @@ struct SiteView: View {
                     else { query = initialQuery; await search(); await browser.loadCategories(client: client) }
                 }
             }
-            // Build 109: warm the first entries' details in the background
-            // so opening one is instant. Build 110: keyed on the whole
-            // id list, so paging in more of the same list re-triggers
-            // and the appended chunk warms too; the coordinator dedupes
-            // against titles already handled this session, the cache
-            // and in-flight prefetches, and queues at most twelve new
-            // titles per trigger.
-            .appOnChange(of: browser.videos.map(\.id)) { _, _ in
-                DetailPrefetch.shared.prefetch(client: client, videos: browser.videos)
-            }
         }
     }
     private var pageActive: Bool {
@@ -2409,9 +2399,6 @@ struct VideoDetailView: View {
     @State private var showsConfigCenter = false
     #endif
     @State private var requestTask: Task<Void, Never>?
-    /// Build 110: the stale-while-revalidate refresh behind a cache-hit
-    /// detail render; cancelled when the page goes away.
-    @State private var revalidateTask: Task<Void, Never>?
     @State private var detail: Video?
     /// Short labels (第1集) for lines whose episode names are file names, by episode id (#318). Display only.
     @State private var episodeLabels: [Episode.ID: String] = [:]
@@ -2525,7 +2512,7 @@ struct VideoDetailView: View {
                 store.searchModel.suspend()
                 if detail == nil { await loadDetail() }
             }
-            .onDisappear { requestTask?.cancel(); revalidateTask?.cancel() }
+            .onDisappear { requestTask?.cancel() }
             #if os(iOS)
             .appOnChange(of: localPageActive) { _, active in if !active { requestTask?.cancel() } }
             #endif
@@ -2698,39 +2685,14 @@ struct VideoDetailView: View {
         let episode = detail?.episodes.first { $0.id == loadingEpisode }
         return episode.map { L10n.text("Getting the video link for %@…", EpisodeRow.title($0.name)) } ?? L10n.text("Getting the video link…")
     }
-    /// Build 109: cache first, then join an in-flight list prefetch for
-    /// this title instead of a second request, else fetch fresh and cache
-    /// it now (not only at playback). The tag lands in the diagnostics
-    /// line so a cold open, a prefetched open and a joined open can be
-    /// told apart in Sam's export.
-    private func fetchDetail() async throws -> (video: Video, prefetch: String) {
-        if let preloaded { return (preloaded, "preloaded") }
-        let cacheable = client.site.type == 3 || client.site.type == 4
-        if cacheable, let cached = client.cachedDetail(video.id) { return (cached, "hit") }
-        var joined = false
-        if let task = DetailPrefetch.shared.join(client: client, id: video.id) {
-            joined = true
-            do { return (try await task.value, "join") }
-            catch {
-                // Prefetch failure is silent background noise; the page
-                // the viewer actually opened retries once on its own.
-                if Task.isCancelled { throw error }
-                if cacheable, let cached = client.cachedDetail(video.id) { return (cached, "hit") }
-            }
-        }
-        let value = try await client.detail(video.id)
-        client.storeDetailCache(value)
-        return (value, joined ? "join-miss" : "miss")
-    }
     private func loadDetail() async {
         guard !busy else { return }
         busy = true; error = nil
         defer { busy = false }
         do {
-            let started = Date()
-            let (value, prefetch) = try await fetchDetail()
-            Diagnostics.shared.record(.info, "catalog",
-                "detail load ms=\(Int(Date().timeIntervalSince(started) * 1000)) prefetch=\(prefetch) source=\(client.site.key)")
+            let value: Video
+            if let preloaded { value = preloaded }
+            else { value = try await client.detail(video.id, cached: client.site.type == 3 || client.site.type == 4) }
             try Task.checkCancellation()
             // Worked out once, off the main thread: a line can hold thousands of episodes.
             let episodes = value.episodes
@@ -2745,18 +2707,6 @@ struct VideoDetailView: View {
             #if os(tvOS)
             Task { try? await Task.sleep(for: .milliseconds(100)); playFocused = true }
             #endif
-            // Build 110: a cache hit renders instantly but may be stale
-            // in a way that matters — dou's Hongguo detail returns a
-            // single line while its season probe is still running and
-            // the multi-season lines only exist on a later fetch, so a
-            // cached single-line detail used to lock the upgrade out
-            // for the cache's whole six hours. Revalidate behind the
-            // render; cold opens (miss/join/preloaded) already hold a
-            // fresh detail and behave exactly as before.
-            if prefetch == "hit" {
-                revalidateTask?.cancel()
-                revalidateTask = Task { await revalidateDetail(cached: value) }
-            }
         } catch {
             guard !Task.isCancelled else { return }
             Diagnostics.shared.failure("catalog", "detail \(client.reportContext)", error)
@@ -2765,80 +2715,6 @@ struct VideoDetailView: View {
             // The loading placeholder that held focus is gone: Retry in the hero takes it.
             Task { try? await Task.sleep(for: .milliseconds(100)); playFocused = true }
             #endif
-        }
-    }
-    /// Build 110: stale-while-revalidate behind a cache-hit render.
-    /// Fetches a fresh detail without touching `busy` or the page; if
-    /// the lines or episodes changed, the page and the cache take the
-    /// fresh detail. The selected line survives when its flag still
-    /// exists, the selected episode is re-matched by id, and history /
-    /// resume key on episode id and address, which a line upgrade
-    /// does not change (Hongguo episode URLs stay pure vid), so
-    /// continue-watching is untouched.
-    ///
-    /// One fetch is not always enough: while the spider's season probe
-    /// is still running, its detail answers single-line from cache, so
-    /// an unchanged first answer retries twice more while the page is
-    /// open (about +12 s and +30 s), then stops. Against dou those
-    /// retries are spider-cache hits; against any type 3/4 source the
-    /// whole revalidate is at most three detail calls per cached open,
-    /// and it stops early the moment anything changes. A fresh detail
-    /// with no episodes never replaces a cached one that has them.
-    private func revalidateDetail(cached: Video) async {
-        var current = cached
-        for attempt in 0..<3 {
-            if attempt > 0 {
-                try? await Task.sleep(for: .seconds(attempt == 1 ? 12 : 18))
-            }
-            guard !Task.isCancelled, detail?.id == cached.id else { return }
-            let started = Date()
-            guard let fresh = try? await client.detail(video.id), !Task.isCancelled else {
-                Diagnostics.shared.record(.info, "catalog",
-                    "detail revalidate attempt=\(attempt) result=failed source=\(client.site.key)")
-                return
-            }
-            let ms = Int(Date().timeIntervalSince(started) * 1000)
-            guard fresh.id == cached.id, !fresh.episodes.isEmpty || current.episodes.isEmpty else {
-                Diagnostics.shared.record(.info, "catalog",
-                    "detail revalidate attempt=\(attempt) result=empty ms=\(ms) source=\(client.site.key)")
-                return
-            }
-            client.storeDetailCache(fresh)
-            guard fresh.episodes != current.episodes else {
-                Diagnostics.shared.record(.info, "catalog",
-                    "detail revalidate attempt=\(attempt) result=unchanged ms=\(ms) lines=\(flags.count) eps=\(current.episodes.count) source=\(client.site.key)")
-                current = fresh
-                continue
-            }
-            // Playback preparation in flight keeps the page it started
-            // from; the cache already holds the fresh detail for the
-            // next open.
-            guard loadingEpisode == nil else {
-                Diagnostics.shared.record(.info, "catalog",
-                    "detail revalidate attempt=\(attempt) result=changed-deferred ms=\(ms) source=\(client.site.key)")
-                return
-            }
-            let episodes = fresh.episodes
-            let (labels, details) = await Task.detached(priority: .userInitiated) {
-                let labels = EpisodeLabels.labels(episodes)
-                return (labels, EpisodeFileInfo.details(episodes, labels: labels))
-            }.value
-            guard !Task.isCancelled, detail?.id == cached.id else { return }
-            let keptFlag = selectedFlag
-            detail = fresh
-            episodeLabels = labels
-            episodeDetails = details
-            if let keptFlag, flags.contains(keptFlag) {
-                selectedFlag = keptFlag
-            } else if selectedFlag != nil {
-                selectedFlag = flags.first
-            }
-            if let selected = selectedEpisode {
-                selectedEpisode = fresh.episodes.first { $0.id == selected.id }
-            }
-            Diagnostics.shared.record(.info, "catalog",
-                "detail revalidate attempt=\(attempt) result=changed ms=\(ms) lines=\(flags.count) eps=\(fresh.episodes.count) source=\(client.site.key)")
-            return
         }
     }
     /// What this device knows shows at once; otherwise the lookup starts once the source's details are in (their
