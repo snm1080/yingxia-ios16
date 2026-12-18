@@ -202,6 +202,9 @@
           "NSBonjourServices": [
             "_yingxia._tcp"
           ],
+          "LSApplicationQueriesSchemes": [
+            "senplayer"
+          ],
           "CFBundleDevelopmentRegion": "en",
           "UILaunchScreen": {}
         },

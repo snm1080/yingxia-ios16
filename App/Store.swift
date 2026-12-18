@@ -1362,6 +1362,21 @@ import TVCore
         }
     }
 
+    /// Build 112 DLNA连播: resolve the episode after `channel` for casting,
+    /// regardless of the local auto-play/prefetch switches. The local player
+    /// stays on the original episode (paused); the cast chain walks history
+    /// contexts within the same catalog scope.
+    func castNextChannel(after channel: Channel) async -> Channel? {
+        guard let catalog = catalog(for: channel), let next = nextEpisode(after: channel) else { return nil }
+        do {
+            let resolved = try await catalog.client.playback(next)
+            return episodeChannel(resolved, video: catalog.video, episode: next, client: catalog.client)
+        } catch {
+            Diagnostics.shared.failure("dlna", "next episode flag=\(next.flag)", error)
+            return nil
+        }
+    }
+
     /// The queued episode started playing by itself: it becomes the one playing, as if it had been chosen.
     func advance(to next: Channel, from channel: Channel) {
         if CloudFiles.isFile(next.url), playing == channel { playing = next; return }

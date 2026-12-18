@@ -16,6 +16,8 @@ struct CompactPlayerCastingPanel: View {
     @State private var issue: String?
     @State private var work: Task<Void, Never>?
     @State private var connectedDisplay = false
+    @State private var dlna = DLNACastController()
+    @State private var manualHost = UserDefaults.standard.string(forKey: "dlnaManualHost") ?? ""
     var body: some View {
         WithPerceptionTracking {
             VStack(alignment: .leading, spacing: 14) {
@@ -37,6 +39,64 @@ struct CompactPlayerCastingPanel: View {
                     }
                 }
                 if let issue { Text(issue).font(.system(size: 16)).foregroundStyle(.orange).accessibilityIdentifier("player.cast.error") }
+                Divider()
+                // Build 112: DLNA casting (LAN only) with连播, plus SenPlayer.
+                HStack(spacing: 10) {
+                    Label("DLNA 投屏", systemImage: "tv").font(.system(size: 17, weight: .semibold))
+                    Spacer(minLength: 4)
+                    if dlna.discovering { ProgressView() }
+                    Button("搜索设备") { dlna.discover() }.font(.system(size: 16))
+                }
+                if let castingTo = dlna.castingTo {
+                    HStack(spacing: 10) {
+                        Label("正在投屏到 \(castingTo)", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 16)).foregroundStyle(.green).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("停止投屏") { dlna.stopCasting() }.font(.system(size: 16))
+                    }
+                    if let title = dlna.castingTitle {
+                        Text(title).font(.system(size: 15)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Text("播完自动连播下一集。").font(.system(size: 15)).foregroundStyle(.secondary)
+                }
+                ForEach(dlna.renderers) { renderer in
+                    WithPerceptionTracking {
+                        Button {
+                            dlna.cast(channel, position: session.isLive ? 0 : session.position, to: renderer) { current in
+                                await store.castNextChannel(after: current)
+                            }
+                            session.engine.pause()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "tv")
+                                Text(renderer.name).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.system(size: 16))
+                            }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 10) {
+                    TextField("电视 IP（搜不到时手动输入）", text: $manualHost)
+                        .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                        .textFieldStyle(LocalGlassTextFieldStyle()).font(.system(size: 16))
+                    Button("添加") { dlna.addManual(host: manualHost) }.font(.system(size: 16))
+                        .disabled(manualHost.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let dlnaIssue = dlna.issue {
+                    Text(dlnaIssue).font(.system(size: 16)).foregroundStyle(.orange)
+                }
+                Divider()
+                Button {
+                    if !SenPlayerHandoff.open(channel) { issue = "无法打开 SenPlayer，确认已安装。" }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "play.rectangle")
+                        Text("用 SenPlayer 播放").font(.system(size: 17, weight: .semibold))
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.system(size: 16))
+                    }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
                 Divider()
                 Label("AirPlay 视频投屏", systemImage: "rectangle.on.rectangle").font(.system(size: 17, weight: .semibold))
                 if connectedDisplay {
