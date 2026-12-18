@@ -102,6 +102,18 @@ stage = out / 'ipa-staging'
 payload = stage / 'Payload'
 payload.mkdir(parents=True, exist_ok=False)
 shutil.copytree(app, payload / app.name, symlinks=True)
+# Ad-hoc sign the staged app with the multicast entitlement so DLNA SSDP
+# multicast send/join is permitted after TrollStore install (it preserves
+# entitlements when fake-signing). Without it iOS silently drops multicast.
+entitlements = repo / 'Config/Yingxia.entitlements'
+subprocess.run(['codesign', '--force', '--deep', '--sign', '-',
+                '--entitlements', str(entitlements), str(payload / app.name)],
+               check=True, capture_output=True, text=True)
+signed = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(payload / app.name)],
+                        capture_output=True, text=True)
+(out / 'entitlements-check.log').write_text(signed.stdout + signed.stderr)
+assert 'com.apple.developer.networking.multicast' in signed.stdout + signed.stderr, \
+    'multicast entitlement missing after ad-hoc signing'
 build_label = str(info['CFBundleVersion']).zfill(2)
 ipa = out / f"Yingxia-{info['CFBundleShortVersionString']}-build{build_label}-iOS16.2-NoJava-unsigned.ipa"
 assert not ipa.exists(), ipa
@@ -110,8 +122,11 @@ with zipfile.ZipFile(ipa) as z:
     assert z.testzip() is None
     assert all(name.startswith('Payload/') for name in z.namelist())
     assert plistlib.loads(z.read(f'Payload/{app.name}/Info.plist')) == info
-    packaged_app_sha256 = hashlib.sha256(z.read(f"Payload/{app.name}/{info['CFBundleExecutable']}")).hexdigest()
-    assert packaged_app_sha256 == validation['app_sha256']
+    # The staged executable is ad-hoc signed above, so its bytes differ from
+    # the unsigned archive validation hash by design; check the entitlement
+    # travelled into the packaged binary instead.
+    packaged_binary = z.read(f"Payload/{app.name}/{info['CFBundleExecutable']}")
+    assert b'com.apple.developer.networking.multicast' in packaged_binary
 
 report = {
     'ipa': str(ipa), 'bytes': ipa.stat().st_size,

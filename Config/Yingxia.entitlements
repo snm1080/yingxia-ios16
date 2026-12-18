@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- DLNA SSDP discovery needs multicast send/join, which iOS gates behind this
+     entitlement (MiraPlay/WebHTV-class casters carry it via App Store signing).
+     The unsigned CI build is ad-hoc signed with this file at packaging time;
+     TrollStore preserves entitlements when it fake-signs on install. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+</dict>
+</plist>
