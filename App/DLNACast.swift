@@ -301,18 +301,38 @@ enum DLNADiscovery {
                 }
             } == bytes.count
         }
-        func message(host: String) -> String {
-            var lines = ["M-SEARCH * HTTP/1.1", "HOST: \(host):1900", "MAN: \"ssdp:discover\""]
-            if host == "239.255.255.250" { lines.append("MX: 2") }
-            lines += ["ST: urn:schemas-upnp-org:device:MediaRenderer:1",
-                      "USER-AGENT: iOS/17 UPnP/1.1 Yingxia/1.0", "", ""]
-            return lines.joined(separator: "\r\n")
+        // Build 115: WebHTV (jUPnP) discovers 4XVR where 114 could not.
+        // jUPnP searches ST: ssdp:all with HOST: 239.255.255.250:1900 and
+        // MX, and its registry also hears NOTIFY ssdp:alive. 114 unicast
+        // only MediaRenderer:1 with HOST set to the target's own address
+        // and no MX — renderers that validate HOST against the multicast
+        // address, or only answer ssdp:all/rootdevice, stay silent. So
+        // every host now gets the jUPnP-shaped packet (HOST always the
+        // multicast address, MX: 2) for ssdp:all plus MediaRenderer:1,
+        // and we try joining the multicast group to hear NOTIFY too
+        // (may still be refused without the entitlement; logged).
+        func message(st: String) -> String {
+            ["M-SEARCH * HTTP/1.1", "HOST: 239.255.255.250:1900",
+             "MAN: \"ssdp:discover\"", "MX: 2", "ST: \(st)",
+             "USER-AGENT: iOS/17 UPnP/1.1 Yingxia/1.0", "", ""].joined(separator: "\r\n")
+        }
+        let searchTypes = ["ssdp:all", "urn:schemas-upnp-org:device:MediaRenderer:1"]
+        var membership: Int32 = 0
+        if let interface {
+            var group = ip_mreq()
+            group.imr_multiaddr = in_addr(s_addr: inet_addr("239.255.255.250"))
+            group.imr_interface = in_addr(s_addr: inet_addr(interface.address))
+            membership = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group,
+                                    socklen_t(MemoryLayout<ip_mreq>.size))
+            if membership != 0 {
+                Diagnostics.shared.record(.info, "dlna", "multicast join refused errno=\(errno)")
+            }
         }
 
         var multicastOK = false
         if hosts == nil {
-            multicastOK = send(message(host: "239.255.255.250"), to: "239.255.255.250")
-            if multicastOK { _ = send(message(host: "239.255.255.250"), to: "239.255.255.250") }
+            multicastOK = send(message(st: "ssdp:all"), to: "239.255.255.250")
+            if multicastOK { _ = send(message(st: "ssdp:all"), to: "239.255.255.250") }
             else { Diagnostics.shared.record(.info, "dlna", "multicast search not sent errno=\(errno)") }
         }
         var unicast = hosts ?? interface.map { neighbours(of: $0.address, netmask: $0.netmask) } ?? []
@@ -323,9 +343,11 @@ enum DLNADiscovery {
         var buffer = [UInt8](repeating: 0, count: 8192)
         while Date() < deadline {
             if !unicast.isEmpty {
-                for host in unicast.prefix(32) where !send(message(host: host), to: host) {
-                    refused += 1
-                    if refusal == 0 { refusal = errno }
+                for host in unicast.prefix(32) {
+                    for st in searchTypes where !send(message(st: st), to: host) {
+                        refused += 1
+                        if refusal == 0 { refusal = errno }
+                    }
                 }
                 unicast.removeFirst(min(32, unicast.count))
             }
@@ -349,7 +371,7 @@ enum DLNADiscovery {
             }
         }
         Diagnostics.shared.record(.info, "dlna",
-            "search sweep=\(sweepCount) refused=\(refused) errno=\(refusal) replies=\(replies) locations=\(locations.count) multicast=\(multicastOK ? "sent" : "blocked") interface=\(interface?.address ?? "none")")
+            "search sweep=\(sweepCount) refused=\(refused) errno=\(refusal) replies=\(replies) locations=\(locations.count) multicast=\(multicastOK ? "sent" : "blocked") join=\(membership == 0 ? "ok" : "refused") interface=\(interface?.address ?? "none")")
         return locations
     }
 
