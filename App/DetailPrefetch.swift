@@ -12,12 +12,21 @@ import TVCore
 /// most two prefetches run at once at utility priority so browsing and
 /// playback keep the source and the CPU. A joined prefetch is promoted
 /// past the queue — the viewer is waiting on it now.
+///
+/// Build 110: the limit rises 6 → 12 and paging counts too. The list
+/// view re-triggers on every append; the coordinator remembers which
+/// titles it has already queued this session (`handled`) and warms up
+/// to `listLimit` not-yet-handled entries per trigger, so a newly
+/// paged-in chunk gets its own dozen without re-queueing the head.
+/// Deliberately no wider: every warmed title is a detail request
+/// against the source's identity, and twelve per page at concurrency
+/// two is the restraint Sam asked to keep.
 @MainActor
 final class DetailPrefetch {
     static let shared = DetailPrefetch()
 
-    /// How many list entries one list page warms.
-    nonisolated static let listLimit = 6
+    /// How many not-yet-handled list entries one trigger warms.
+    nonisolated static let listLimit = 12
     /// How many prefetches run at once; the rest queue in list order.
     private nonisolated static let concurrency = 2
 
@@ -34,26 +43,39 @@ final class DetailPrefetch {
     /// which is origin + sourceKey + videoID — the same identity the
     /// cache and history use, so joining needs no second key scheme.
     private var inFlight: [String: Entry] = [:]
+    /// Titles already queued (or found in flight) this session, so a
+    /// paging append queues the new chunk instead of the head again.
+    /// A failed prefetch is not retried from the list; the detail page
+    /// fetches on its own when opened. Capped — clearing it only costs
+    /// a cache check per title inside each task, never a refetch of a
+    /// title still in the detail cache.
+    private var handled: Set<String> = []
     private var running = 0
     private var waiters: [Waiter] = []
 
     private init() {}
 
-    /// Warms the first entries of a list. Folders and plugin actions have
-    /// no detail to fetch, titles already in flight are left alone, and
-    /// only type 3/4 sources read the detail cache at all. The cache
-    /// check itself runs inside each task, off the main thread: decoding
-    /// up to six cached details during a list render would jank it.
-    /// One summary line per list that queued anything; never per title.
+    /// Warms up to `listLimit` entries of a list that this session has
+    /// not queued yet, in list order — the head on first load, the
+    /// newly appended chunk after paging. Folders and plugin actions
+    /// have no detail to fetch, titles already handled are left alone,
+    /// and only type 3/4 sources read the detail cache at all. The
+    /// cache check itself runs inside each task, off the main thread:
+    /// decoding up to twelve cached details during a list render would
+    /// jank it. One summary line per trigger that queued anything;
+    /// never per title.
     func prefetch(client: CatalogClient, videos: [Video]) {
         guard client.site.type == 3 || client.site.type == 4 else { return }
+        if handled.count > 2000 { handled.removeAll() }
         var queued = 0, skipped = 0
-        for video in videos.prefix(Self.listLimit) {
+        for video in videos {
+            if queued >= Self.listLimit { break }
             let key = client.detailCacheScope(video.id)
-            guard !video.isFolder, video.action == nil, inFlight[key] == nil else {
+            guard !video.isFolder, video.action == nil, inFlight[key] == nil, !handled.contains(key) else {
                 skipped += 1
                 continue
             }
+            handled.insert(key)
             queued += 1
             start(client: client, id: video.id, key: key)
         }
