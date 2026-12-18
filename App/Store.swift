@@ -14,6 +14,12 @@ import TVCore
     let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog()])
     #endif
     let music = MusicPlaybackSession()
+    /// Build 117: DLNA casting outlives the casting panel. It was panel
+    /// @State, so closing the panel destroyed the controller and its
+    /// 连播 poll task — casting worked, auto-next never fired.
+    #if os(iOS)
+    let dlnaCast = DLNACastController()
+    #endif
     /// The Music page's charts, playlists and new albums; fetched when that page first shows.
     /// The music extensions' library groups come after the catalogs' shelves.
     let musicBrowse = MusicBrowseModel(sources: MusicBrowseModel.defaultSources() + [MusicExtensionCatalog()])

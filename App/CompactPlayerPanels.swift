@@ -16,7 +16,7 @@ struct CompactPlayerCastingPanel: View {
     @State private var issue: String?
     @State private var work: Task<Void, Never>?
     @State private var connectedDisplay = false
-    @State private var dlna = DLNACastController()
+    private var dlna: DLNACastController { store.dlnaCast }
     @State private var manualHost = UserDefaults.standard.string(forKey: "dlnaManualHost") ?? ""
     var body: some View {
         WithPerceptionTracking {

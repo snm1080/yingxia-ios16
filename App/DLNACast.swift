@@ -34,6 +34,7 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
     @PerceptionIgnored private var sawPlaying = false
     @PerceptionIgnored private var lastRelTime = 0.0
     @PerceptionIgnored private var lastDuration = 0.0
+    @PerceptionIgnored private var lastTransport = ""
 
     // MARK: Discovery
 
@@ -153,7 +154,7 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
         }
         current = channel
         castingTitle = channel.name
-        castStarted = Date(); sawPlaying = false; lastRelTime = position; lastDuration = 0
+        castStarted = Date(); sawPlaying = false; lastRelTime = position; lastDuration = 0; lastTransport = ""
         Diagnostics.shared.record(.info, "dlna", "pushed title=\(channel.name) mime=\(mime) pos=\(Int(position))")
     }
 
@@ -171,13 +172,25 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
                 if transport == "PLAYING" { self.sawPlaying = true }
                 if let info = try? await DLNASOAP.action(renderer, "GetPositionInfo",
                                                          arguments: [("InstanceID", "0")]) {
-                    if let rel = info["RelTime"].flatMap(Self.parseClock) { self.lastRelTime = rel }
+                    if let rel = info["RelTime"].flatMap(Self.parseClock) {
+                        if rel > self.lastRelTime + 1 { self.sawPlaying = true }
+                        self.lastRelTime = rel
+                    }
                     if let dur = info["TrackDuration"].flatMap(Self.parseClock), dur > 0 { self.lastDuration = dur }
+                }
+                if transport != self.lastTransport {
+                    self.lastTransport = transport
+                    Diagnostics.shared.record(.info, "dlna",
+                        "transport=\(transport) rel=\(Int(self.lastRelTime)) dur=\(Int(self.lastDuration)) sawPlaying=\(self.sawPlaying)")
                 }
                 let elapsed = Date().timeIntervalSince(self.castStarted)
                 let nearEnd = self.lastDuration > 0 && self.lastRelTime >= self.lastDuration - 20
                 let endedUnknown = self.lastDuration == 0 && elapsed > 90
-                guard transport == "STOPPED", self.sawPlaying, elapsed > 20, nearEnd || endedUnknown else { continue }
+                // 4XVR-class renderers end as STOPPED or NO_MEDIA_PRESENT;
+                // some park at PAUSED_PLAYBACK on the last frame.
+                let ended = transport == "STOPPED" || transport == "NO_MEDIA_PRESENT"
+                    || (transport == "PAUSED_PLAYBACK" && nearEnd)
+                guard ended, self.sawPlaying, elapsed > 20, nearEnd || endedUnknown else { continue }
                 guard let next = await self.nextProvider?(current) else {
                     Diagnostics.shared.record(.info, "dlna", "ended, no next episode")
                     self.stopCasting()
