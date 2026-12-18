@@ -55,27 +55,42 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
             self.discovering = false
             Diagnostics.shared.record(.info, "dlna", "discovery locations=\(locations.count) renderers=\(found.count)")
             if found.isEmpty {
-                self.issue = "未发现 DLNA 设备。可在下方手动输入电视 IP，或确认电视已开启投屏/DLNA 且与本机同一 Wi-Fi。"
+                self.issue = "未发现 DLNA 设备。确认设备已开启 DLNA 投屏（如 4XVR 设置里的「DLNA投屏」开关）且与本机同一 Wi-Fi，或在下方手动输入设备 IP。"
             }
         }
     }
 
-    /// Manual fallback: probe the common description paths on a typed IP.
+    /// Manual fallback: ask the typed IP directly with unicast M-SEARCH
+    /// (the reply carries the real description URL, whatever port/path the
+    /// renderer uses — 4XVR included), then probe common description paths
+    /// in parallel if it stays silent.
     func addManual(host: String) {
         let host = host.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { return }
         discovering = true; issue = nil
         Task { [weak self] in
-            let ports = [49152, 49153, 49154, 1900, 8080, 8200, 1400, 2870, 8008, 9080, 55001, 60000]
-            let paths = ["/description.xml", "/dmr.xml", "/rootDesc.xml", "/upnp/description.xml",
-                         "/DeviceDescription.xml", "/description/device.xml", "/ssdp/device-desc.xml"]
             var renderer: DLNARenderer?
-            outer: for port in ports {
-                for path in paths {
-                    guard let url = URL(string: "http://\(host):\(port)\(path)") else { continue }
-                    if let found = await DLNADiscovery.describe(url, timeout: 1.2) {
-                        renderer = found; break outer
+            for location in await DLNADiscovery.search(hosts: [host]) {
+                if let found = await DLNADiscovery.describe(location) { renderer = found; break }
+            }
+            if renderer == nil {
+                let ports = [49152, 49153, 49154, 4004, 1900, 8080, 8200, 1400, 2870, 8008,
+                             9080, 7777, 9000, 55001, 60000, 10243, 38400]
+                let paths = ["/description.xml", "/dmr.xml", "/rootDesc.xml", "/upnp/description.xml",
+                             "/DeviceDescription.xml", "/description/device.xml", "/ssdp/device-desc.xml",
+                             "/upnp/devices/MediaRenderer/description.xml"]
+                renderer = await withTaskGroup(of: DLNARenderer?.self) { group in
+                    for port in ports {
+                        for path in paths {
+                            guard let url = URL(string: "http://\(host):\(port)\(path)") else { continue }
+                            group.addTask { await DLNADiscovery.describe(url, timeout: 1.5) }
+                        }
                     }
+                    for await found in group where found != nil {
+                        group.cancelAll()
+                        return found
+                    }
+                    return nil
                 }
             }
             guard let self else { return }
@@ -86,7 +101,7 @@ struct DLNARenderer: Identifiable, Hashable, Sendable {
                 }
                 UserDefaults.standard.set(host, forKey: "dlnaManualHost")
             } else {
-                self.issue = "在 \(host) 未找到 DLNA 描述文件，确认 IP 与电视投屏开关。"
+                self.issue = "在 \(host) 未找到 DLNA 渲染器，确认 IP 正确且设备已开启 DLNA 投屏开关（如 4XVR 设置里的「DLNA投屏」）。"
             }
         }
     }
@@ -222,50 +237,72 @@ enum DLNAError: LocalizedError {
 // MARK: - SSDP discovery
 
 enum DLNADiscovery {
-    /// M-SEARCH to the SSDP multicast group and the subnet broadcast (the
-    /// latter answers on renderers that ignore multicast from apps without
-    /// the multicast entitlement). Collects LOCATION URLs for ~3 s.
-    static func search() async -> [URL] {
+    /// SSDP M-SEARCH. Build 112 sent only to the multicast group and the
+    /// subnet broadcast; on iOS multicast needs the
+    /// com.apple.developer.networking.multicast entitlement (absent in this
+    /// unsigned build, so those packets never leave), and most renderers
+    /// listen on the multicast group only, so broadcast goes unheard —
+    /// Sam's Quest 4XVR was invisible. Build 113 therefore also unicasts
+    /// M-SEARCH to every host in the local subnet: a renderer's UDP 1900
+    /// socket answers unicast searches too, and unicast needs only the
+    /// local-network permission. `hosts` restricts the sweep to typed IPs.
+    static func search(hosts: [String]? = nil) async -> [URL] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: searchBlocking())
+                continuation.resume(returning: searchBlocking(hosts: hosts))
             }
         }
     }
 
-    private static func searchBlocking() -> [URL] {
+    private static func searchBlocking(hosts: [String]?) -> [URL] {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
         var broadcast: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: 0, tv_usec: 400_000)
+        var timeout = timeval(tv_sec: 0, tv_usec: 300_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let targets = ["urn:schemas-upnp-org:device:MediaRenderer:1",
-                       "urn:schemas-upnp-org:service:AVTransport:1", "ssdp:all"]
-        for host in ["239.255.255.250", "255.255.255.255"] {
-            for target in targets {
-                let message = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: \(target)\r\n\r\n"
-                var addr = sockaddr_in()
-                addr.sin_family = sa_family_t(AF_INET)
-                addr.sin_port = in_port_t(1900).bigEndian
-                addr.sin_addr.s_addr = inet_addr(host)
-                _ = message.withCString { ptr in
-                    withUnsafePointer(to: &addr) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            sendto(fd, ptr, strlen(ptr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                        }
+                       "urn:schemas-upnp-org:device:MediaRenderer:2",
+                       "urn:schemas-upnp-org:service:AVTransport:1",
+                       "upnp:rootdevice", "ssdp:all"]
+        func send(_ host: String, _ target: String) {
+            let message = "M-SEARCH * HTTP/1.1\r\nHOST: \(host):1900\r\n" +
+                "MAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
+                "USER-AGENT: iOS UPnP/1.1 Yingxia/1.0\r\nST: \(target)\r\n\r\n"
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(1900).bigEndian
+            addr.sin_addr.s_addr = inet_addr(host)
+            _ = message.withCString { ptr in
+                withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(fd, ptr, strlen(ptr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
             }
         }
+        let sweep = hosts ?? subnetHosts()
+        for round in 0..<2 {
+            if hosts == nil {
+                for host in ["239.255.255.250", "255.255.255.255"] {
+                    for target in targets { send(host, target) }
+                }
+            }
+            for host in sweep {
+                send(host, targets[0])
+                send(host, targets[4])
+            }
+            if round == 0 { usleep(400_000) }
+        }
         var locations: [URL] = []
-        let deadline = Date().addingTimeInterval(3)
+        var replies = 0
+        let deadline = Date().addingTimeInterval(hosts == nil ? 4.5 : 3)
         var buffer = [UInt8](repeating: 0, count: 8192)
         while Date() < deadline {
             let count = recv(fd, &buffer, buffer.count, 0)
             guard count > 0 else { continue }
+            replies += 1
             let text = String(decoding: buffer[..<count], as: UTF8.self)
             for line in text.split(separator: "\r\n") {
                 let parts = line.split(separator: ":", maxSplits: 1)
@@ -275,7 +312,43 @@ enum DLNADiscovery {
                 locations.append(url)
             }
         }
+        Diagnostics.shared.record(.info, "dlna",
+            "search sweep=\(sweep.count) replies=\(replies) locations=\(locations.count)")
         return locations
+    }
+
+    /// Every usable host address in the Wi-Fi subnet (capped to the /24
+    /// containing this device on wider subnets).
+    private static func subnetHosts() -> [String] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
+        defer { freeifaddrs(interfaces) }
+        var chosen: (address: UInt32, mask: UInt32)?
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = pointer {
+            defer { pointer = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET),
+                  let maskAddr = current.pointee.ifa_netmask else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            let address = UInt32(bigEndian: addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            })
+            let mask = UInt32(bigEndian: maskAddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            })
+            guard address != 0, (address >> 24) != 127, mask != 0 else { continue }
+            if name == "en0" { chosen = (address, mask); break }
+            if chosen == nil { chosen = (address, mask) }
+        }
+        guard let (address, rawMask) = chosen else { return [] }
+        let mask = rawMask | 0xFFFFFF00  // cap the sweep at a /24
+        let network = address & mask
+        let broadcast = network | ~mask
+        guard broadcast > network + 1 else { return [] }
+        return ((network + 1)..<broadcast).filter { $0 != address }.map {
+            "\($0 >> 24 & 0xFF).\($0 >> 16 & 0xFF).\($0 >> 8 & 0xFF).\($0 & 0xFF)"
+        }
     }
 
     /// Fetch a device description and pull the AVTransport control URL.
@@ -297,11 +370,23 @@ enum DLNADiscovery {
         return DLNARenderer(name: name, controlURL: controlURL, serviceType: serviceType)
     }
 
+    /// First `<name>…</name>` value, tolerating namespace prefixes and
+    /// attributes some renderers emit (`<upnp:controlURL …>`).
     private static func tag(_ xml: String, _ name: String) -> String? {
-        guard let open = xml.range(of: "<\(name)>"),
-              let close = xml.range(of: "</\(name)>", range: open.upperBound..<xml.endIndex) else { return nil }
-        let value = xml[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        var searchFrom = xml.startIndex
+        while let open = xml.range(of: "<", range: searchFrom..<xml.endIndex),
+              let gt = xml.range(of: ">", range: open.upperBound..<xml.endIndex) {
+            let inside = xml[open.upperBound..<gt.lowerBound]
+            let element = inside.split(separator: " ").first.map(String.init) ?? ""
+            if element == name || element.hasSuffix(":\(name)") {
+                guard let close = xml.range(of: "</", range: gt.upperBound..<xml.endIndex) else { return nil }
+                let value = xml[gt.upperBound..<close.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return value.isEmpty ? nil : value
+            }
+            searchFrom = gt.upperBound
+        }
+        return nil
     }
 }
 
